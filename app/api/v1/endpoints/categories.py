@@ -7,11 +7,36 @@ from typing import List, Optional
 from app.core.database import get_db
 from app.models.category import Category
 from app.schemas.category import CategoryResponse, CategoryTreeResponse
+from app.services import pricing_service
+from decimal import Decimal
 import logging
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _fee_fields(cat: Category) -> dict:
+    """Fee model + the FINAL margin (after the platform multiplier).
+
+    The vendor Add/Edit Product forms need both the model (percent vs Naira) and
+    the final figure, because that figure is the cap on the vendor's discount.
+    For a ``fixed`` category the final figure is Naira per unit; for a
+    percentage/service category it is the percent charged.
+    """
+    raw_margin = Decimal(str(cat.platform_margin)) if cat.platform_margin is not None else Decimal("0")
+    model = (cat.fee_model or "percentage").strip().lower()
+    multiplier = pricing_service.margin_multiplier()
+    if model == "fixed":
+        final_margin = pricing_service.q2(Decimal(str(cat.fee_fixed or 0)) * multiplier)
+    else:
+        final_margin = pricing_service.q2(raw_margin * multiplier)
+    return {
+        "platform_margin": float(raw_margin),
+        "fee_model": model,
+        "fee_fixed": float(cat.fee_fixed) if cat.fee_fixed else None,
+        "final_margin": float(final_margin),
+    }
 
 
 @router.get("/")
@@ -45,9 +70,7 @@ async def list_categories(
             "parent_id": str(cat.parent_id) if cat.parent_id else None,
             "division": cat.division,
             "default_unit": cat.default_unit,
-            "platform_margin": float(cat.platform_margin) if cat.platform_margin else 0,
-            "fee_model": cat.fee_model or "percentage",
-            "fee_fixed": float(cat.fee_fixed) if cat.fee_fixed else None,
+            **_fee_fields(cat),
             "description": cat.description,
             "display_order": cat.display_order or 0,
             "is_active": cat.is_active,
@@ -62,7 +85,7 @@ async def list_categories(
                     "parent_id": str(child.parent_id) if child.parent_id else None,
                     "division": child.division,
                     "default_unit": child.default_unit,
-                    "platform_margin": float(child.platform_margin) if child.platform_margin else 0,
+                    **_fee_fields(child),
                     "description": child.description,
                     "display_order": child.display_order or 0,
                     "is_active": child.is_active,
@@ -100,7 +123,7 @@ async def get_category(
         "parent_id": str(cat.parent_id) if cat.parent_id else None,
         "division": cat.division,
         "default_unit": cat.default_unit,
-        "platform_margin": float(cat.platform_margin) if cat.platform_margin else 0,
+        **_fee_fields(cat),
         "description": cat.description,
         "display_order": cat.display_order or 0,
         "is_active": cat.is_active,
@@ -112,7 +135,7 @@ async def get_category(
                 "parent_id": str(c.parent_id) if c.parent_id else None,
                 "division": c.division,
                 "default_unit": c.default_unit,
-                "platform_margin": float(c.platform_margin) if c.platform_margin else 0,
+                **_fee_fields(c),
             }
             for c in cat.children
         ],

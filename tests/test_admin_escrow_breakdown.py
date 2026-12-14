@@ -1,13 +1,13 @@
 """Admin escrow fee/tax/commission breakdown + per-line vendor deduction.
 
-Locks in the two halves of the escrow-visibility change:
+Locks in the escrow-visibility change:
 
-  * `pricing_service` can report the client/vendor margin split **per line** (the
-    escrow release pays vendors line by line) *without* moving the aggregate
-    order-level figure the settlement ledger already depends on;
-  * `release_order_escrow` transfers the line total MINUS that line's vendor-borne
-    margin share, and the admin order-detail endpoint exposes the whole
-    fee / tax / commission triangle the Escrow screen renders.
+  * `pricing_service` reports the vendor-funded discount **per line**;
+  * `release_order_escrow` transfers the line total MINUS that discount;
+  * checkout snapshots on `order_items` win over live recomputation, so a later
+    category/listing edit cannot change what a settled order pays;
+  * the admin order-detail endpoint exposes the whole fee / tax / commission
+    triangle the Escrow screen renders.
 
 No database, no network: the async services/endpoint are driven with scripted
 fakes, matching `test_pricing_margin.py` / `test_favorites.py`.
@@ -24,9 +24,6 @@ from app.config import settings
 from app.services import pricing_service as pricing
 from app.services import runtime_settings
 
-CLIENT = Decimal("0.40")
-VENDOR = Decimal("0.60")
-
 
 @pytest.fixture(autouse=True)
 def clean_runtime_overrides(monkeypatch):
@@ -36,8 +33,7 @@ def clean_runtime_overrides(monkeypatch):
     monkeypatch.setattr(settings, "VAT_ENABLED", True, raising=False)
     monkeypatch.setattr(settings, "VAT_RATE", "7.5", raising=False)
     monkeypatch.setattr(settings, "VAT_BASE", "subtotal_plus_margin", raising=False)
-    monkeypatch.setattr(settings, "CLIENT_MARGIN_SHARE", str(CLIENT), raising=False)
-    monkeypatch.setattr(settings, "VENDOR_MARGIN_SHARE", str(VENDOR), raising=False)
+    monkeypatch.setattr(settings, "MARGIN_MULTIPLIER", "1.5", raising=False)
     monkeypatch.setattr(settings, "SETTLEMENT_COMMISSION_RATE", "0.0", raising=False)
     monkeypatch.setattr(settings, "SETTLEMENT_ENABLED", False, raising=False)
     yield
@@ -114,7 +110,16 @@ def _percent_category(category_id="c-pct", margin=Decimal("5.00")):
     )
 
 
-def _item_line(product_id, unit_price, quantity, *, item_id=None, vendor_id="vendor-1"):
+def _item_line(
+    product_id,
+    unit_price,
+    quantity,
+    *,
+    item_id=None,
+    vendor_id="vendor-1",
+    platform_fee=None,
+    vendor_discount=None,
+):
     """An OrderItem-shaped line (same attributes the services actually read)."""
     return SimpleNamespace(
         id=item_id or product_id,
@@ -127,6 +132,8 @@ def _item_line(product_id, unit_price, quantity, *, item_id=None, vendor_id="ven
         vendor_id=vendor_id,
         vendor_status="pending",
         vendor=None,
+        platform_fee=None if platform_fee is None else Decimal(str(platform_fee)),
+        vendor_discount=None if vendor_discount is None else Decimal(str(vendor_discount)),
     )
 
 
@@ -138,45 +145,43 @@ def test_item_key_prefers_the_row_id_and_falls_back_to_the_position():
     assert pricing.item_key({}, 0) == "idx:0"
 
 
-def test_vendor_margins_by_item_splits_each_line_on_its_own_margin():
-    """Every line carries the deduction that belongs to it, not a share of the total."""
+def test_vendor_margins_by_item_uses_each_lines_listing_discount():
+    """Every line carries the discount configured on its own listing."""
     lines = [_item_line("p-a", 1000, 10), _item_line("p-b", 5000, 2)]
     db = _ScriptedSession(
-        [("p-a", "c-pct"), ("p-b", "c-pct")],   # Product.id, Product.category_id
+        # Product.id, Product.category_id, Product.vendor_discount (Naira/unit)
+        [("p-a", "c-pct", Decimal("20")), ("p-b", "c-pct", Decimal("20"))],
         [_percent_category()],
     )
 
     margins = asyncio.run(pricing.vendor_margins_by_item(db, lines))
 
-    # 5% of 10,000 = 500 margin -> 60% vendor share = 300 (same for the 5,000 x 2 line).
-    assert margins == {"p-a": Decimal("300.00"), "p-b": Decimal("300.00")}
+    # 20/unit x 10 and x 2; both are below the 7.5% (x1.5) line margin.
+    assert margins == {"p-a": Decimal("200.00"), "p-b": Decimal("40.00")}
 
 
 def test_vendor_margins_by_item_is_zero_safe_for_unresolvable_products():
     lines = [_item_line("p-missing", 1000, 1)]
     db = _ScriptedSession([], [])
     margins = asyncio.run(pricing.vendor_margins_by_item(db, lines))
-    # Falls back to the default 5% margin on the effective price.
-    assert margins == {"p-missing": Decimal("30.00")}
+    # No listing discount resolved -> the vendor bears nothing.
+    assert margins == {"p-missing": Decimal("0.00")}
 
 
-def test_per_line_and_aggregate_splits_can_differ_by_rounding():
-    """Why BOTH helpers exist: splitting each line then summing is not the same as
-    summing then splitting. The aggregate keeps the settlement ledger's old figure."""
-    lines = [_item_line(f"p-{n}", 1000, 1) for n in range(3)]
+def test_checkout_snapshot_wins_over_live_listing_pricing():
+    """A settled order must not change when the listing/category moves later."""
+    lines = [
+        _item_line("p-a", 1000, 10, vendor_discount="300", platform_fee="450"),
+        _item_line("p-b", 5000, 2, vendor_discount="0", platform_fee="750"),
+    ]
+    # No DB result is queued: a snapshot-only basket must not query at all.
+    db = _ScriptedSession()
 
-    def _session():
-        return _ScriptedSession(
-            [("p-0", "c-tiny"), ("p-1", "c-tiny"), ("p-2", "c-tiny")],
-            [SimpleNamespace(id="c-tiny", fee_model="fixed", platform_margin=Decimal("0"),
-                             fee_fixed=Decimal("0.01"))],
-        )
+    per_line = asyncio.run(pricing.vendor_margins_by_item(db, lines))
+    aggregate = asyncio.run(pricing.vendor_margin_for_items(db, lines))
 
-    per_line = asyncio.run(pricing.vendor_margins_by_item(_session(), lines))
-    aggregate = asyncio.run(pricing.vendor_margin_for_items(_session(), lines))
-
-    assert sum(per_line.values()) == Decimal("0.03")   # 0.01 x 3 lines, each split alone
-    assert aggregate == Decimal("0.02")                # 60% of the 0.03 total, rounded once
+    assert per_line == {"p-a": Decimal("300.00"), "p-b": Decimal("0.00")}
+    assert aggregate == Decimal("300.00")
 
 
 def test_order_pricing_breakdown_restates_items_fees_and_vat():
@@ -186,19 +191,20 @@ def test_order_pricing_breakdown_restates_items_fees_and_vat():
         discount_amount=Decimal("0"),
         promo_discount=Decimal("0"),
     )
-    db = _ScriptedSession([("p-a", "c-pct")], [_percent_category()])
-
-    result, client_share, vendor_share = asyncio.run(
-        pricing.order_pricing_breakdown(db, order)
+    db = _ScriptedSession(
+        [("p-a", "c-pct", Decimal("30"))],   # listing discount: 30/unit
+        [_percent_category()],
     )
 
+    result = asyncio.run(pricing.order_pricing_breakdown(db, order))
+
+    # 5% configured x1.5 = 7.5%; 10,000 -> 750 total margin.
     assert result.subtotal == Decimal("10000.00")
-    assert result.platform_fee == Decimal("200.00")      # 40% of the 500 margin
-    assert result.vendor_fee == Decimal("300.00")        # 60% of the 500 margin
-    assert result.platform_margin_total == Decimal("500.00")
-    assert result.vat_amount == Decimal("765.00")        # 7.5% of (10,000 + 200)
-    assert result.total_amount == Decimal("12465.00")    # + 1,500 shipping
-    assert (client_share, vendor_share) == (CLIENT, VENDOR)
+    assert result.platform_margin_total == Decimal("750.00")
+    assert result.vendor_fee == Decimal("300.00")        # 30/unit x 10
+    assert result.platform_fee == Decimal("450.00")      # margin - discount
+    assert result.vat_amount == Decimal("783.75")        # 7.5% of (10,000 + 450)
+    assert result.total_amount == Decimal("12733.75")    # + 1,500 shipping
     assert result.breakdown[0]["fee_model"] == "percentage"
     assert result.breakdown[0]["vendor_fee"] == 300.0
 
@@ -211,7 +217,7 @@ def _patch_margins(monkeypatch, value="300.00"):
     monkeypatch.setattr(pricing, "vendor_margins_by_item", _margins)
 
 
-def test_release_deducts_the_vendor_share_from_each_line(monkeypatch):
+def test_release_deducts_the_vendor_discount_from_each_line(monkeypatch):
     from app.api.v1.endpoints import orders
 
     _patch_margins(monkeypatch, "300.00")
@@ -345,13 +351,16 @@ def test_admin_order_detail_exposes_the_fee_tax_and_commission_breakdown(monkeyp
     # round-trip so the scripted query order below stays deterministic.
     monkeypatch.setattr(runtime_settings, "refresh", _no_refresh)
 
-    item = _item_line("p-a", 1000, 10, vendor_id="vendor-1")
+    item = _item_line(
+        "p-a", 1000, 10, vendor_id="vendor-1",
+        platform_fee="450", vendor_discount="300",
+    )
     order = SimpleNamespace(
         id="order-1", order_number="ORD-1", status="delivered",
         payment_status="completed", payment_method="card",
         subtotal=Decimal("10000.00"), shipping_fee=Decimal("0"),
-        tax_amount=Decimal("765.00"), discount_amount=Decimal("0"),
-        promo_discount=Decimal("0"), total_amount=Decimal("10965.00"),
+        tax_amount=Decimal("783.75"), discount_amount=Decimal("0"),
+        promo_discount=Decimal("0"), total_amount=Decimal("11233.75"),
         created_at=None, estimated_delivery_date=None, delivered_at=None,
         shipping_address=None, user=None, items=[item],
     )
@@ -362,7 +371,7 @@ def test_admin_order_detail_exposes_the_fee_tax_and_commission_breakdown(monkeyp
     )
     db = _ScriptedSession(
         [order],                              # the order itself
-        [("p-a", "c-pct")],                   # Product.id, Product.category_id
+        [("p-a", "c-pct", Decimal("30"))],     # Product: id, category, discount
         [_percent_category()],                # Category (fee model)
         [job],                                # DeliveryJob
         [SimpleNamespace(id="drv-1", vendor_id="vendor-1")],   # fleet driver
@@ -373,21 +382,22 @@ def test_admin_order_detail_exposes_the_fee_tax_and_commission_breakdown(monkeyp
         UUID("11111111-1111-1111-1111-111111111111"), {}, db
     ))
 
-    # Buyer side: what was actually charged.
+    # Buyer side: what was actually charged (snapshotted on the order line).
     assert data["promo_discount"] == 0.0
-    assert data["charged"]["platform_fee"] == 200.0
-    assert data["charged"]["total_amount"] == 10965.0
+    assert data["charged"]["platform_fee"] == 450.0
+    assert data["charged"]["total_amount"] == 11233.75
 
-    # Supplier side: per-line split, and the net that leaves escrow.
+    # Supplier side: per-line discount, and the net that leaves escrow.
     assert data["items"][0]["vendor_fee"] == 300.0
-    assert data["items"][0]["client_fee"] == 200.0
+    assert data["items"][0]["platform_fee"] == 450.0
+    assert data["items"][0]["client_fee"] == 450.0
     assert data["items"][0]["net_transfer"] == 9700.0
     assert data["pricing"]["vendor_fee"] == 300.0
     assert data["pricing"]["breakdown"][0]["vendor_fee"] == 300.0
     assert data["pricing"]["matches_current_config"] is True
 
     # Tax.
-    assert data["tax"]["vat_amount_charged"] == 765.0
+    assert data["tax"]["vat_amount_charged"] == 783.75
     assert data["tax"]["vat_base"] == "subtotal_plus_margin"
 
     # Driver leg: fleet drivers are paid by their vendor, not by us.
@@ -400,8 +410,8 @@ def test_admin_order_detail_exposes_the_fee_tax_and_commission_breakdown(monkeyp
     # Reconciliation.
     assert data["distribution"]["supplier_net"] == 9700.0
     assert data["distribution"]["supplier_deduction"] == 300.0
-    assert data["distribution"]["platform_fee_from_buyer"] == 200.0
-    assert data["distribution"]["platform_total"] == 500.0      # 200 + 300 + 0 commission
+    assert data["distribution"]["platform_fee_from_buyer"] == 450.0
+    assert data["distribution"]["platform_total"] == 750.0      # 450 + 300 + 0 commission
     assert data["distribution"]["driver_net"] == 1500.0
-    assert data["distribution"]["reconciles_to"] == 10200.0     # 10,965 - 765 VAT
+    assert data["distribution"]["reconciles_to"] == 10450.0     # 11,233.75 - 783.75 VAT
     assert data["distribution"]["settlement_enabled"] is False

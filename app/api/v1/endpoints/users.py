@@ -323,6 +323,8 @@ class NotificationPreferences(BaseModel):
     messages: bool = True
     promotions: bool = False
     email_notifications: bool = True
+    # Master switch for paid SMS: opt-in, because every message is charged to
+    # this account's wallet. Off also means "do not text me demand broadcasts".
     sms_notifications: bool = False
     # Granular settings-screen toggles (builder/supplier settings).
     email_orders: bool = True

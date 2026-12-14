@@ -1,11 +1,11 @@
 """Admin pricing endpoints (Phase 9) - category margin/fee-model editor + VAT and
-margin-split configuration.
+the single platform-margin multiplier.
 
 `categories.py` is a read-only public surface, so the write path for per-category
 pricing lives here behind an admin-only guard. All money-affecting switches are
 restricted to admin/super_admin (matching settlements).
 """
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Optional
 from uuid import UUID
 
@@ -31,10 +31,26 @@ PRICING_SETTING_KEYS = (
     "vat_enabled",
     "vat_rate",
     "vat_base",
-    "client_margin_share",
-    "vendor_margin_share",
+    # Final margin = configured margin x this multiplier (1.5 default).
+    "margin_multiplier",
 )
 PRICING_SECTION = "pricing"
+
+#: Naira-denominated per-action charges this screen owns (see
+#: `app.services.service_charge_service`, which is the enforcement point).
+SERVICE_CHARGE_SETTING_KEYS = (
+    "token_value_ngn",
+    "sms_price_per_page_ngn",
+    "boq_generation_manual_price_ngn",
+    "boq_generation_drawing_price_per_page_ngn",
+    "boq_verification_price_per_page_ngn",
+    "export_pdf_price_ngn",
+    "export_excel_price_ngn",
+    "export_docx_price_ngn",
+    "export_csv_price_ngn",
+    "free_tier_enabled",
+    "free_tier_monthly_credit_ngn",
+)
 
 
 class CategoryFeeUpdate(BaseModel):
@@ -47,8 +63,25 @@ class PricingConfigUpdate(BaseModel):
     vat_enabled: Optional[bool] = None
     vat_rate: Optional[float] = Field(None, ge=0, le=100)
     vat_base: Optional[str] = None
-    client_margin_share: Optional[float] = Field(None, ge=0, le=1)
-    vendor_margin_share: Optional[float] = Field(None, ge=0, le=1)
+    # 1.5 = the configured category margin is multiplied by 1.5 (3% -> 4.5%).
+    margin_multiplier: Optional[float] = Field(None, gt=0, le=10)
+
+
+class ServiceChargesUpdate(BaseModel):
+    """Naira price list for per-action charges (₦, not tokens)."""
+
+    # The anchor: how many Naira one token is worth. Must stay above zero.
+    token_value_ngn: Optional[float] = Field(None, gt=0)
+    sms_price_per_page_ngn: Optional[float] = Field(None, ge=0)
+    boq_generation_manual_price_ngn: Optional[float] = Field(None, ge=0)
+    boq_generation_drawing_price_per_page_ngn: Optional[float] = Field(None, ge=0)
+    boq_verification_price_per_page_ngn: Optional[float] = Field(None, ge=0)
+    export_pdf_price_ngn: Optional[float] = Field(None, ge=0)
+    export_excel_price_ngn: Optional[float] = Field(None, ge=0)
+    export_docx_price_ngn: Optional[float] = Field(None, ge=0)
+    export_csv_price_ngn: Optional[float] = Field(None, ge=0)
+    free_tier_enabled: Optional[bool] = None
+    free_tier_monthly_credit_ngn: Optional[float] = Field(None, ge=0)
 
 
 def _serialize_category(cat: Category) -> dict:
@@ -133,22 +166,20 @@ async def admin_update_category_fee(
 
 @router.get("/pricing/config", dependencies=[Depends(pricing_guard)])
 async def admin_get_pricing_config(db: AsyncSession = Depends(get_db)):
-    """VAT + margin-split configuration currently in effect."""
+    """VAT + single platform-margin multiplier currently in effect."""
     from app.services import runtime_settings
     from app.services import pricing_service
-    from app.services.settlement_service import margin_split
 
     await runtime_settings.refresh(db, force=True)
     cfg = pricing_service.load_pricing_config()
-    client_share, vendor_share = margin_split()
     return {
         "settings": runtime_settings.snapshot(),
         "effective": {
             "vat_enabled": cfg.vat_enabled,
             "vat_rate": pricing_service.f2(cfg.vat_rate),
             "vat_base": cfg.vat_base,
-            "client_margin_share": pricing_service.f2(client_share),
-            "vendor_margin_share": pricing_service.f2(vendor_share),
+            # Every category margin is multiplied by this before it is charged.
+            "margin_multiplier": pricing_service.f2(pricing_service.margin_multiplier()),
         },
         "available_vat_bases": list(VALID_VAT_BASES),
     }
@@ -160,7 +191,7 @@ async def admin_update_pricing_config(
     current_user=Depends(pricing_guard),
     db: AsyncSession = Depends(get_db),
 ):
-    """Update VAT + margin-split settings (hot paths pick these up within the TTL)."""
+    """Update VAT + the single platform-margin multiplier."""
     from app.services import runtime_settings
 
     data = payload.model_dump(exclude_none=True)
@@ -182,17 +213,11 @@ async def admin_update_pricing_config(
         else:
             updates[key] = str(value)
 
-    # The two margin shares must not both be zero, otherwise the platform earns
-    # nothing on a sale.
-    try:
-        client = Decimal(updates.get("client_margin_share", "0.40"))
-        vendor = Decimal(updates.get("vendor_margin_share", "0.60"))
-    except InvalidOperation:
-        raise HTTPException(http_status.HTTP_400_BAD_REQUEST, detail="Invalid margin share")
-    if (client + vendor) <= 0:
+    multiplier = Decimal(updates.get("margin_multiplier", "1.5"))
+    if multiplier <= 0:
         raise HTTPException(
             http_status.HTTP_400_BAD_REQUEST,
-            detail="client_margin_share + vendor_margin_share must be greater than 0",
+            detail="margin_multiplier must be greater than 0",
         )
 
     actor = str(getattr(current_user, "id", "admin") or "admin")
@@ -216,3 +241,89 @@ async def admin_update_pricing_config(
     runtime_settings.invalidate()
     await runtime_settings.refresh(db, force=True)
     return {"updated": list(updates.keys()), "settings": runtime_settings.snapshot()}
+
+
+# ── Service charges (₦ per action) ──────────────────────────────────────────
+
+def _service_charge_payload() -> dict:
+    """Effective Naira price list + the token conversions it produces."""
+    from app.services import runtime_settings
+    from app.services import service_charge_service as charges
+
+    rates = charges.load_rates()
+    return {
+        "settings": runtime_settings.snapshot(),
+        "rates": {key: float(value) for key, value in rates.items()},
+        "free_tier_enabled": runtime_settings.get_bool("free_tier_enabled", True),
+        "free_tier_monthly_tokens": float(charges.free_tier_monthly_tokens()),
+        "derived": charges.describe_rates(),
+        "keys": list(SERVICE_CHARGE_SETTING_KEYS),
+    }
+
+
+@router.get("/pricing/service-charges", dependencies=[Depends(pricing_guard)])
+async def admin_get_service_charges(db: AsyncSession = Depends(get_db)):
+    """Naira price list for BOQ generation/verification, exports, SMS and free tier."""
+    from app.services import runtime_settings
+
+    await runtime_settings.refresh(db, force=True)
+    return _service_charge_payload()
+
+
+@router.put("/pricing/service-charges", dependencies=[Depends(pricing_guard)])
+async def admin_update_service_charges(
+    payload: ServiceChargesUpdate,
+    current_user=Depends(pricing_guard),
+    db: AsyncSession = Depends(get_db),
+):
+    """Update the Naira price of each charged action.
+
+    Validation mirrors the enforcement rules in `service_charge_service`: the
+    token value must be positive (otherwise no Naira price could be converted)
+    and every price is non-negative. Unknown keys are impossible - the request
+    model is the allowlist.
+    """
+    from app.services import runtime_settings
+
+    data = payload.model_dump(exclude_none=True)
+    if not data:
+        raise HTTPException(http_status.HTTP_400_BAD_REQUEST, detail="No settings supplied")
+
+    updates: dict[str, str] = {}
+    for key, value in data.items():
+        if key == "free_tier_enabled":
+            updates[key] = "true" if value else "false"
+        else:
+            updates[key] = str(Decimal(str(value)).quantize(Decimal("0.01")))
+
+    token_value = Decimal(updates.get(
+        "token_value_ngn",
+        runtime_settings.get_str("token_value_ngn", "500") or "500",
+    ))
+    if token_value <= 0:
+        raise HTTPException(
+            http_status.HTTP_400_BAD_REQUEST,
+            detail="token_value_ngn must be greater than 0",
+        )
+
+    actor = str(getattr(current_user, "id", "admin") or "admin")
+    now = datetime.utcnow()
+    for key, value in updates.items():
+        row = (await db.execute(
+            select(SystemSetting).where(SystemSetting.key == key)
+        )).scalar_one_or_none()
+        if row:
+            row.value = value
+            row.section = PRICING_SECTION
+            row.updated_by = actor
+            row.updated_at = now
+        else:
+            db.add(SystemSetting(
+                key=key, value=value, section=PRICING_SECTION,
+                description="Service charge (Naira) configuration", updated_by=actor,
+            ))
+    await db.commit()
+
+    runtime_settings.invalidate()
+    await runtime_settings.refresh(db, force=True)
+    return {"updated": list(updates.keys()), **_service_charge_payload()}

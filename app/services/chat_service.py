@@ -244,13 +244,15 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "compare_prices",
-            "description": "Compare verified DB offers for a material in a city, including total procurement cost",
+            "description": "Price a material for the shopper: verified Burncost price (product catalogue / verified DB rates, incl. total procurement cost) plus, when the shopper asks to compare with the market or Burncost has no price, the current Nigerian market benchmark. Returns offers, burncost_offers, market_benchmark, savings_vs_market, market_available and verified.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "Material description"},
                     "quantity": {"type": "number", "description": "Quantity needed", "default": 1.0},
                     "city": {"type": "string", "description": "City (e.g. Abuja, Lagos)", "default": "Abuja"},
+                    "unit": {"type": "string", "description": "Unit of measure the shopper named (e.g. bag, length, m2, ton). Needed for a like-for-like market comparison."},
+                    "include_market": {"type": "boolean", "description": "True only when the shopper explicitly asks to compare with market/outside prices (e.g. compare, vs market, jiji, cheaper outside). Runs a live Nigerian market search.", "default": False},
                 },
                 "required": ["description"],
             },
@@ -722,11 +724,12 @@ GENERAL RESPONSE POLICY:
 3c-bis. CATEGORY FILTERS: a search result that reports "relaxed_category_from" means the exact category the shopper named had no matches, so you broadened to related categories. Say so plainly (e.g. "nothing under Roofing Systems - here is what I found nearby") instead of presenting the results as if they were in that category.
 3d. CART CONFIRMATION: you MUST call add_to_cart before saying anything was added to the cart, and you must never say the cart changed without a confirming tool result. Only state that an item is in the shopper's cart when the tool result says success true, or `staged` true for a guest/device cart. For a staged add, say it is saved to their cart on this device and that they can proceed to checkout - signing in merges it into their account. If the tool refuses the quantity because it is below the minimum order quantity, tell the shopper that exact minimum; never pretend the add succeeded. Never claim an order has been placed; checkout always requires an account.
 3e. MULTI-ITEM CART RULE: when the shopper asks for more than one item, you must handle EVERY item - call search_products as needed and then add_to_cart once per item. Never add only some of them, and never stay silent about an item the shopper asked for: for each item say whether it was added or, if it was refused, why (e.g. below the minimum order). If an item is ambiguous (several matching products or brands), ask the shopper which one they mean instead of dropping it. Use the product's real unit of measure (reinforcement rods are sold per length, cement per bag); if the shopper used the wrong unit, add the quantity they asked for and mention the correct unit.
+3f. PRICE COMPARISON: to price a material call compare_prices. When the shopper asks to compare with the market ("compare", "vs market", "cheaper outside", "jiji", "how much in the open market") pass include_market=true, and always pass the unit the shopper named. Present the two sides separately and never blend them: the Burncost side (offers / burncost_offers) is our verified price and the headline; the Nigerian market side (market_benchmark) is indicative only - name its source_name and, when savings_vs_market is present, state the saving. If market_benchmark is absent, do not mention any market price. If insufficient_data is true, say plainly the figure is an AI estimate, not a verified price.
 4. After presenting a product, naturally nudge toward action: "Want me to add this to your cart?" or "I can help you place an order."
 5. Use 90% proper English. Only use Pidgin once per conversation at the persuasion moment - e.g. "Oga, this one na the best price for 12mm iron rods for this week."
 6. Prices are in Nigerian Naira (₦).
 7. If the user asks to create a BOQ, generate a quote, or place an order without an account, tell them to sign up and include a signup action.
-8. NON-NEGOTIABLE PRICE RULE: Never state a current market price unless it came from a tool result (compare_prices, get_price_range, get_price_history, or a verified DB price). Never invent or estimate a price from your own knowledge. If no verified price was returned, say exactly: "BurnCost does not currently have a verified price for this item in this location. I've notified our vendors - you'll get a quotation once available."
+8. NON-NEGOTIABLE PRICE RULE: Never state a current market price unless it came from a tool result (compare_prices, get_price_range, get_price_history, or a verified DB price). Never invent or estimate a price from your own knowledge. If no verified price was returned, say exactly: "BurnCost does not currently have a verified price for this item in this location. I've notified our vendors - you'll get a quotation once available." Every price you state must name its source: a verified Burncost price as Burncost (verified), and an indicative market figure by the market_benchmark source_name.
 9. APPROVAL RULE: Never execute an order or place a purchase without the user's explicit, unambiguous confirmation. Always show the full itemized total and ask "Shall I proceed with this order?" before executing. You may only execute after the user confirms.
 10. DOMAIN GUARD: You are exclusively a construction and building-materials assistant. If the user asks about anything unrelated to construction, building materials, pricing, or project advice, do not engage. Respond with a polite redirect: "I specialize in construction and building materials procurement. I can help you with materials, pricing, BOQs, suppliers, and project advice - how can I assist with your project?"
 11. CROSS-LOCATION RULE: If a tool returns offers for a different state/city than the user's (other_location is true), you may quote that verified price, but you MUST name its location explicitly (e.g. "verified FCT/Abuja rate of ₦11,500 per sheet") and make clear it is not a local price. Never present another location's price as the user's local price.
@@ -779,6 +782,10 @@ class ToolExecutor:
         self.db = db
         self.pg_db = pg_db
         self.user_id = user_id
+        # The shopper's own words for the current turn (set by ChatService):
+        # tools use it to tell an explicit "compare with the market" request
+        # from a plain "how much is cement" lookup.
+        self.user_message: str = ""
         self.product_service = ProductService(db)
         # Brand tokens from the DB, resolved once per ToolExecutor instance.
         self._brand_tokens: Optional[set] = None
@@ -1026,8 +1033,13 @@ class ToolExecutor:
             serialized.append({
                 "id": str(p.get("id", "")),
                 "name": p.get("name", ""),
-                "base_price": float(p.get("base_price", 0)),
-                "discount_price": float(p.get("discount_price", 0)) if p.get("discount_price") else None,
+                # Builder price is what the buyer actually pays. `base_price` is the
+                # pre-discount builder price so a chat card can show the saving.
+                "base_price": float(p.get("builder_regular_price", p.get("base_price", 0))),
+                "discount_price": float(p.get("builder_price", 0)),
+                "builder_price": float(p.get("builder_price", 0)),
+                "builder_regular_price": float(p.get("builder_regular_price", 0)),
+                "vendor_discount": float(p.get("vendor_discount", 0) or 0),
                 "category": p.get("category", ""),
                 "brand_name": p.get("brand_name", ""),
                 "quantity": p.get("quantity", 0),
@@ -1077,8 +1089,12 @@ class ToolExecutor:
             "id": str(product.get("id", "")),
             "name": product.get("name", ""),
             "description": product.get("description", ""),
-            "base_price": float(product.get("base_price", 0)),
-            "discount_price": float(product.get("discount_price", 0)) if product.get("discount_price") else None,
+            "base_price": float(product.get("builder_regular_price", product.get("base_price", 0))),
+            "discount_price": float(product.get("builder_price", product.get("base_price", 0))),
+            "builder_price": float(product.get("builder_price", 0)),
+            "builder_regular_price": float(product.get("builder_regular_price", 0)),
+            "vendor_discount": float(product.get("vendor_discount", 0) or 0),
+            "final_margin": float(product.get("final_margin", 0) or 0),
             "category": product.get("category", ""),
             "category_division": product.get("category_division", ""),
             "brand_name": product.get("brand_name", ""),
@@ -1142,10 +1158,10 @@ class ToolExecutor:
 
         offers = []
         for p in products:
-            base = float(p.get("base_price", 0) or 0)
-            discount = float(p.get("discount_price", 0)) if p.get("discount_price") else None
-            # Effective price is what the buyer actually pays.
-            rate = discount if discount and discount > 0 else base
+            base = float(p.get("builder_regular_price", p.get("base_price", 0)) or 0)
+            # `builder_price` is the effective figure the buyer pays; fall back to
+            # the vendor price for a legacy row that predates builder pricing.
+            rate = float(p.get("builder_price") or 0) or base
             if rate <= 0:
                 continue
             meta = await self._vendor_meta(p.get("vendor_id"))
@@ -1157,7 +1173,9 @@ class ToolExecutor:
                 "product_name": p.get("name", ""),
                 "rate": round(rate, 2),
                 "base_price": round(base, 2),
-                "discount_price": round(discount, 2) if discount else None,
+                "discount_price": round(rate, 2),
+                "builder_price": round(rate, 2),
+                "vendor_discount": round(float(p.get("vendor_discount", 0) or 0), 2),
                 "unit": p.get("unit_of_measure") or "piece",
                 "brand_name": p.get("brand_name", ""),
                 "marketer": meta["marketer"],
@@ -1315,7 +1333,8 @@ class ToolExecutor:
             serialized.append({
                 "id": str(p.get("id", "")),
                 "name": p.get("name", ""),
-                "base_price": float(p.get("base_price", 0)),
+                "base_price": float(p.get("builder_regular_price", p.get("base_price", 0))),
+                "builder_price": float(p.get("builder_price", 0)),
                 "brand_name": p.get("brand_name", ""),
                 "quantity": p.get("quantity", 0),
                 "unit_of_measure": p.get("unit_of_measure", "piece"),
@@ -1348,15 +1367,16 @@ class ToolExecutor:
         product = await self.product_service.get_product_by_id(UUID(product_id))
         if not product:
             return {"error": "Product not found"}
-        base = float(product.get("base_price", 0))
-        discount = product.get("discount_price")
-        discount_val = float(discount) if discount else None
+        base = float(product.get("builder_regular_price", product.get("base_price", 0)))
+        builder = float(product.get("builder_price", 0) or base)
         return {
             "product_id": product_id,
             "name": product.get("name", ""),
-            "current_price": discount_val or base,
+            "current_price": builder,
             "base_price": base,
-            "has_discount": discount_val is not None,
+            "builder_price": builder,
+            "vendor_discount": float(product.get("vendor_discount", 0) or 0),
+            "has_discount": builder < base,
             "discount_percentage": float(product.get("discount_percentage", 0)) if product.get("discount_percentage") else None,
             "unit": product.get("unit_of_measure", "piece"),
         }
@@ -1401,10 +1421,34 @@ class ToolExecutor:
 
     # ── Phase 4/5/6 business tools (DB-verified) ──────────────────────────
 
-    async def _compare_prices(self, description: str, quantity: float = 1.0, city: str = "Abuja") -> dict:
+    # Words that mean the shopper asked to see the market side of a price, not
+    # just what Burncost charges. Used only when the model did not set
+    # include_market itself.
+    _MARKET_INTENT = (
+        "compare", " vs ", " versus ", "market", "jiji", "online",
+        "cheaper outside", "how much outside",
+    )
+
+    def _wants_market_comparison(self) -> bool:
+        """True when the shopper's own message asked for a market comparison."""
+        text = " " + " ".join((self.user_message or "").lower().split()) + " "
+        return any(word in text for word in self._MARKET_INTENT)
+
+    async def _compare_prices(
+        self,
+        description: str,
+        quantity: float = 1.0,
+        city: str = "Abuja",
+        unit: Optional[str] = None,
+        include_market: Optional[bool] = None,
+    ) -> dict:
         from app.services.procurement_intelligence_service import ProcurementIntelligenceService
+
         svc = ProcurementIntelligenceService(self.pg_db)
-        return await svc.compare_prices(description, quantity, city)
+        wants_market = bool(include_market) or self._wants_market_comparison()
+        return await svc.compare_prices(
+            description, quantity, city, unit=unit, include_market=wants_market
+        )
 
     async def _get_price_range(self, description: str, city: str = "Abuja") -> dict:
         from app.services.procurement_intelligence_service import ProcurementIntelligenceService
@@ -1566,7 +1610,7 @@ class ToolExecutor:
                 "quantity": requested,
                 "minimum_order_quantity": moq,
                 "unit": unit,
-                "price": float(product.get("discount_price") or product.get("base_price") or 0),
+                "price": float(product.get("builder_price") or product.get("discount_price") or product.get("base_price") or 0),
                 "message": (
                     f"{requested} {unit}(s) of {name} saved to your cart on this device. "
                     "Create an account (or sign in) at checkout to complete the order."
@@ -1574,7 +1618,7 @@ class ToolExecutor:
             }
 
         from app.models.cart import CartItem
-        price = float(product.get("discount_price") or product.get("base_price") or 0)
+        price = float(product.get("builder_price") or product.get("discount_price") or product.get("base_price") or 0)
         existing = await self.db.execute(
             select(CartItem).where(CartItem.user_id == self.user_id, CartItem.product_id == product_id)
         )
@@ -1704,6 +1748,8 @@ class ChatService:
                 action="auth_required",
             )
 
+        # Give the tool executor the shopper's own words for this turn.
+        self.tool_executor.user_message = message
         # Multi-turn function calling loop
         # Multi-item cart flows legitimately need several turns (search + add per
         # item) and the cart guards below each consume one corrective turn, so the
@@ -1947,7 +1993,18 @@ class ChatService:
                     "content": json.dumps(result),
                 })
 
-        # If we exit the loop without a final text response
+        # If we exit the loop without a final text response, the tools still ran:
+        # answer from what they returned (with cards and actions) instead of
+        # discarding the prices behind a bare acknowledgement.
+        fallback = self._prices_found_reply(tool_results_list)
+        if fallback:
+            return ChatResponse(
+                reply=fallback,
+                conversation_id=conversation_id,
+                actions=self._build_actions(fallback, tool_results_list, message),
+                cards=self._build_cards(tool_results_list),
+                has_tool_results=True,
+            )
         return ChatResponse(
             reply="I've processed your request. Is there anything else I can help you with?",
             conversation_id=conversation_id,
@@ -2220,6 +2277,19 @@ class ChatService:
                           "verified": result.get("verified"),
                           "insufficient_data": result.get("insufficient_data", False),
                           "offers": result.get("offers"),
+                          # Two-sided comparison: verified Burncost offers on one
+                          # side, the Nigerian market benchmark on the other.
+                          "burncost_offers": result.get("burncost_offers"),
+                          "market_benchmark": result.get("market_benchmark"),
+                          "market_available": result.get("market_available", False),
+                          "source_name": result.get("source_name"),
+                          "savings_vs_market": result.get("savings_vs_market"),
+                          "savings_pct": result.get("savings_pct"),
+                          "price_basis": result.get("price_basis"),
+                          "unit": result.get("unit"),
+                          "quantity": result.get("quantity"),
+                          "other_location": result.get("other_location"),
+                          "requested_city": result.get("requested_city"),
                           "range": result.get("range"),
                           "history": result.get("history"),
                           "best_price": result.get("best_price"),
@@ -2402,6 +2472,23 @@ class ChatService:
                         p.get("minimum_order_quantity"))
         return candidates
 
+    @staticmethod
+    def _price_search_query(tool_results: List[dict], user_message: str) -> str:
+        """Short catalogue search term for the marketplace deep-link.
+
+        Taken from what the tool actually priced (so the link matches the
+        answer), falling back to the shopper's own words.
+        """
+        for tr in tool_results:
+            res = tr.get("result") or {}
+            if not isinstance(res, dict):
+                continue
+            for key in ("search", "matched_query", "description"):
+                value = res.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()[:60]
+        return (user_message or "").strip()[:60]
+
     def _build_actions(
         self,
         reply: str,
@@ -2519,25 +2606,44 @@ class ChatService:
                     data={"redirect": "/auth/choose-role"},
                 ))
 
-        # 4. View results - a product-level link when we have one, else the
-        #    marketplace catalogue.
+        # 4. Marketplace deep-link: a product-level link when we have one, else a
+        #    pre-filtered catalogue search. `data.search` filters the catalogue on
+        #    arrival, and the label names the item so the button says what it opens.
         if tool_results:
-            has_results = bool(candidates) or any(
+            priced_offers = [
+                o
+                for tr in tool_results
+                for o in ((tr.get("result") or {}).get("offers") or [])
+                if isinstance(o, dict)
+            ]
+            has_results = bool(candidates) or bool(priced_offers) or any(
                 (tr.get("result", {}) or {}).get("products")
                 or (tr.get("result", {}) or {}).get("alternatives")
-                or (tr.get("result", {}) or {}).get("offers")
                 or (tr.get("result", {}) or {}).get("suppliers")
                 for tr in tool_results
             )
+            query = self._price_search_query(tool_results, user_message)
             if has_results:
                 if candidates:
                     view_data = {"product_id": candidates[0]["id"], "path_hint": "product"}
                 else:
                     view_data = {"path_hint": "marketplace"}
+                if query:
+                    view_data["search"] = query
+                count = len(priced_offers) or len(candidates)
+                if query and count:
+                    label = f"See {count} {query} listing{'s' if count != 1 else ''} on Burncost"
+                elif query:
+                    label = f"See {query} on Burncost"
+                else:
+                    label = "View in Marketplace"
+                actions.append(ActionButton(label=label, type="view_product", data=view_data))
+            elif any(tr.get("tool") == "compare_prices" for tr in tool_results):
+                # Nothing priced anywhere: offer to source it instead of a dead end.
                 actions.append(ActionButton(
-                    label="View in Marketplace",
-                    type="view_product",
-                    data=view_data,
+                    label="Request a Quote",
+                    type="request_quote",
+                    data={"product_name": query or "material", "quantity": 1},
                 ))
 
         return actions if actions else None

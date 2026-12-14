@@ -118,7 +118,7 @@ async def release_block_reason(
 
 
 async def _safe_deductions(db, order) -> dict:
-    """Per-line vendor-borne margin shares; a pricing failure never blocks pay."""
+    """Per-line vendor-funded discounts; a pricing failure never blocks pay."""
     try:
         return await _pricing.vendor_margins_by_item(db, getattr(order, "items", []) or [])
     except Exception as exc:
@@ -130,7 +130,7 @@ async def _safe_deductions(db, order) -> dict:
 
 
 def release_plan(order, deductions: dict, scale: float = 1.0) -> list:
-    """Per-line transfer arguments: line total minus the vendor margin share.
+    """Per-line transfer arguments: line total minus the vendor-funded discount.
 
     `scale` lets a partially-refunded order release only the remainder
     (1 - refunded/total) instead of the full line value.

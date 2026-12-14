@@ -5,7 +5,7 @@ from typing import Optional, Dict, Any, List
 import logging
 import asyncio
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
@@ -25,7 +25,6 @@ logger = logging.getLogger(__name__)
 # Phase 10: per-user in-process lock so concurrent token deductions can't
 # double-spend the same balance/free-tier allowance.
 _REDIS_LOCKS: Dict[str, asyncio.Lock] = {}
-_REDIS_LOCKS_GUARD = asyncio.Lock()
 
 # ── Token cost configuration ────────────────────────────────────────────────
 
@@ -48,6 +47,47 @@ TOKEN_COSTS: Dict[str, int] = {
 
 FREE_TIER_MONTHLY_TOKENS = 2
 SIGNUP_FREE_TOKENS = 100
+
+#: Wallet amounts are stored as Numeric(14, 4); round every write the same way.
+TOKEN_QUANT = Decimal("0.0001")
+
+
+def _token_amount(value) -> Decimal:
+    """Coerce any numeric wallet value to a 4dp token amount."""
+    try:
+        return Decimal(str(value if value is not None else 0)).quantize(
+            TOKEN_QUANT, rounding=ROUND_HALF_UP
+        )
+    except Exception:  # noqa: BLE001 - a corrupt row must not break a charge
+        return Decimal("0.0000")
+
+
+def _free_tier_monthly_tokens() -> Decimal:
+    """Monthly free allowance in tokens (0 when the admin disables it).
+
+    Local import: `service_charge_service` imports this module's TokenService
+    when it charges, so a module-level import here would be circular.
+    """
+    from app.services import service_charge_service
+
+    return service_charge_service.free_tier_monthly_tokens()
+
+
+def _user_lock(user_id: str) -> asyncio.Lock:
+    """Per-user lock for the running event loop.
+
+    Synchronous by design: the lookup/creation must be atomic (no await between
+    the check and the store). A lock cached by an earlier event loop - every
+    Celery task runs its own ``asyncio.run`` - is replaced, because awaiting a
+    lock bound to a closed loop raises ``RuntimeError``.
+    """
+    loop = asyncio.get_running_loop()
+    lock = _REDIS_LOCKS.get(user_id)
+    if lock is None or getattr(lock, "_loop", None) not in (None, loop):
+        lock = asyncio.Lock()
+        _REDIS_LOCKS[user_id] = lock
+    return lock
+
 
 # Builders are stored as `customer`. These roles start with an empty wallet;
 # drivers keep the existing signup grant because they do not generate BOQs.
@@ -129,10 +169,10 @@ class TokenService:
         if not usage:
             usage = TokenUsage(
                 user_id=user_id,
-                balance=0,
+                balance=Decimal("0.0000"),
                 lifetime_purchased=0,
-                lifetime_consumed=0,
-                free_tier_used_this_month=0,
+                lifetime_consumed=Decimal("0.0000"),
+                free_tier_used_this_month=Decimal("0.0000"),
                 free_tier_month=datetime.utcnow().strftime("%Y-%m"),
             )
             self.db.add(usage)
@@ -140,15 +180,15 @@ class TokenService:
             await self.db.refresh(usage)
         return usage
 
-    async def get_balance(self, user_id: str) -> int:
-        """Get current token balance."""
+    async def get_balance(self, user_id: str) -> Decimal:
+        """Get current token balance (fractional; 4dp)."""
         usage = await self.get_or_create_usage(user_id)
-        return usage.balance
+        return _token_amount(usage.balance)
 
-    async def check_balance(self, user_id: str, required_tokens: int) -> bool:
+    async def check_balance(self, user_id: str, required_tokens) -> bool:
         """Check if user has sufficient tokens."""
         balance = await self.get_balance(user_id)
-        return balance >= required_tokens
+        return balance >= _token_amount(required_tokens)
 
     # ── Consumption ──────────────────────────────────────────────────────────
 
@@ -159,76 +199,141 @@ class TokenService:
         boq_id: Optional[str] = None,
         description: Optional[str] = None,
     ) -> bool:
-        """
-        Deduct tokens for an action.
-        Returns True if successful, False if insufficient balance.
+        """Deduct the legacy `TOKEN_COSTS` amount for an action.
+
+        Kept for internal actions that still have a fixed token cost. Every
+        Naira-priced service (BOQ generation, verification, exports, SMS) goes
+        through `deduct_amount` via `service_charge_service`.
         """
         cost = TOKEN_COSTS.get(action_type)
         if cost is None:
             logger.warning(f"Unknown action type: {action_type}")
             return False
 
-        # Per-user lock: prevents concurrent requests from double-spending.
-        async with _REDIS_LOCKS_GUARD:
-            lock = _REDIS_LOCKS.get(user_id)
-            if lock is None:
-                lock = asyncio.Lock()
-                _REDIS_LOCKS[user_id] = lock
-        async with lock:
+        async with _user_lock(user_id):
+            return await self._deduct_locked(user_id, action_type, cost, boq_id, description)
+
+    async def deduct_amount(
+        self,
+        user_id: str,
+        tokens,
+        action_type: str,
+        boq_id: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> bool:
+        """Deduct an explicit token amount (fractional allowed).
+
+        This is the enforcement point for admin-priced services: the amount is
+        computed server-side from the Naira price list, never supplied by the
+        client. Returns False when the paid remainder (after the monthly free
+        credit) exceeds the wallet balance.
+        """
+        cost = _token_amount(tokens)
+        if cost < 0:
+            logger.warning(f"Refusing a negative token charge for {action_type}")
+            return False
+
+        async with _user_lock(user_id):
             return await self._deduct_locked(user_id, action_type, cost, boq_id, description)
 
     async def _deduct_locked(
         self,
         user_id: str,
         action_type: str,
-        cost: int,
+        cost,
         boq_id: Optional[str] = None,
         description: Optional[str] = None,
     ) -> bool:
-        """Deduct tokens while holding the per-user lock (no double-spend)."""
+        """Deduct tokens while holding the per-user lock (no double-spend).
+
+        The monthly free credit (a Naira allowance converted to tokens) is
+        applied first; only the remainder is debited. A charge larger than the
+        remaining credit is therefore not free: if the remainder exceeds the
+        wallet balance the whole charge is refused.
+        """
+        cost_amount = _token_amount(cost)
+        if cost_amount <= 0:
+            return True
+
         usage = await self.get_or_create_usage(user_id)
 
-        # Check free tier first
         current_month = datetime.utcnow().strftime("%Y-%m")
         if usage.free_tier_month != current_month:
             usage.free_tier_month = current_month
-            usage.free_tier_used_this_month = 0
+            usage.free_tier_used_this_month = Decimal("0.0000")
 
-        if usage.free_tier_used_this_month < FREE_TIER_MONTHLY_TOKENS:
-            # Use free tier
-            usage.free_tier_used_this_month += 1
+        credit = _free_tier_monthly_tokens()
+        used = _token_amount(usage.free_tier_used_this_month)
+        remaining_free = max(Decimal("0.0000"), credit - used)
+        free_applied = min(remaining_free, cost_amount)
+        paid = _token_amount(cost_amount - free_applied)
+
+        balance = _token_amount(usage.balance)
+        if paid > 0 and balance < paid:
+            return False
+
+        if free_applied > 0:
+            usage.free_tier_used_this_month = _token_amount(used + free_applied)
+        if paid > 0:
+            usage.balance = _token_amount(balance - paid)
+            usage.lifetime_consumed = _token_amount(
+                _token_amount(usage.lifetime_consumed) + paid
+            )
+
+        if paid <= 0:
             transaction = TokenTransaction(
                 user_id=user_id,
                 transaction_type=TransactionType.FREE_TIER.value,
-                amount=0,
-                balance_after=usage.balance,
+                amount=Decimal("0.0000"),
+                balance_after=_token_amount(usage.balance),
                 action_type=action_type,
                 boq_id=boq_id,
                 description=description or f"Free tier: {action_type}",
             )
-            self.db.add(transaction)
-            await self.db.commit()
-            return True
-
-        # Check paid balance
-        if usage.balance < cost:
-            return False
-
-        usage.balance -= cost
-        usage.lifetime_consumed += cost
-
-        transaction = TokenTransaction(
-            user_id=user_id,
-            transaction_type=TransactionType.CONSUMPTION.value,
-            amount=-cost,
-            balance_after=usage.balance,
-            action_type=action_type,
-            boq_id=boq_id,
-            description=description or f"Consumed {cost} token(s) for {action_type}",
-        )
+        else:
+            transaction = TokenTransaction(
+                user_id=user_id,
+                transaction_type=TransactionType.CONSUMPTION.value,
+                amount=-paid,
+                balance_after=_token_amount(usage.balance),
+                action_type=action_type,
+                boq_id=boq_id,
+                description=(
+                    description
+                    or f"Consumed {cost_amount.normalize():f} token(s) for {action_type}"
+                ),
+            )
         self.db.add(transaction)
         await self.db.commit()
         return True
+
+    async def refund_tokens(
+        self,
+        user_id: str,
+        tokens,
+        action_type: str = "refund",
+        boq_id: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> bool:
+        """Credit a charge back to the wallet (e.g. a failed background job)."""
+        amount = _token_amount(tokens)
+        if amount <= 0:
+            return False
+
+        async with _user_lock(user_id):
+            usage = await self.get_or_create_usage(user_id)
+            usage.balance = _token_amount(_token_amount(usage.balance) + amount)
+            self.db.add(TokenTransaction(
+                user_id=user_id,
+                transaction_type=TransactionType.REFUND.value,
+                amount=amount,
+                balance_after=_token_amount(usage.balance),
+                action_type=action_type,
+                boq_id=boq_id,
+                description=description or f"Refund {amount.normalize():f} token(s) for {action_type}",
+            ))
+            await self.db.commit()
+            return True
 
     # ── Purchase ─────────────────────────────────────────────────────────────
 
@@ -393,13 +498,13 @@ class TokenService:
             logger.info("Token credit: %s was already credited concurrently", reference)
             return {"status": "already_credited", "reference": reference, "tokens": tokens}
 
-        usage.balance += tokens
+        usage.balance = _token_amount(_token_amount(usage.balance) + tokens)
         usage.lifetime_purchased += tokens
         self.db.add(TokenTransaction(
             user_id=owner_id,
             transaction_type=TransactionType.PURCHASE.value,
             amount=tokens,
-            balance_after=usage.balance,
+            balance_after=_token_amount(usage.balance),
             reference=reference,
             description=f"Purchased {tokens} tokens (ref: {reference})",
         ))
@@ -409,7 +514,7 @@ class TokenService:
             "status": "credited",
             "reference": reference,
             "tokens": tokens,
-            "balance": usage.balance,
+            "balance": float(_token_amount(usage.balance)),
         }
 
     # ── Signup bonus ─────────────────────────────────────────────────────────
@@ -425,14 +530,14 @@ class TokenService:
         if bonus <= 0:
             return usage
 
-        usage.balance = bonus
+        usage.balance = _token_amount(bonus)
         usage.lifetime_purchased += bonus
 
         transaction = TokenTransaction(
             user_id=user_id,
             transaction_type=TransactionType.PURCHASE.value,
             amount=bonus,
-            balance_after=usage.balance,
+            balance_after=_token_amount(usage.balance),
             description=f"Free signup bonus: {bonus} tokens",
         )
         self.db.add(transaction)
@@ -476,29 +581,43 @@ class TokenService:
 
     # ── Free tier ────────────────────────────────────────────────────────────
 
-    async def get_free_tier_remaining(self, user_id: str) -> int:
-        """Get remaining free tier tokens for this month."""
+    async def get_free_tier_remaining(self, user_id: str) -> Decimal:
+        """Remaining monthly free allowance in tokens (fractional)."""
+        credit = _free_tier_monthly_tokens()
+        if credit <= 0:
+            return Decimal("0.0000")
+
         usage = await self.get_or_create_usage(user_id)
         current_month = datetime.utcnow().strftime("%Y-%m")
 
         if usage.free_tier_month != current_month:
-            return FREE_TIER_MONTHLY_TOKENS
+            return credit
 
-        return max(0, FREE_TIER_MONTHLY_TOKENS - usage.free_tier_used_this_month)
+        used = _token_amount(usage.free_tier_used_this_month)
+        return max(Decimal("0.0000"), credit - used)
 
     # ── Info ─────────────────────────────────────────────────────────────────
 
     async def get_user_token_info(self, user_id: str) -> Dict[str, Any]:
-        """Get full token info for a user."""
+        """Get full token info for a user (wallet + monthly free credit)."""
+        from app.services import runtime_settings
+        from app.services import service_charge_service
+
+        # Keep the Naira token value fresh (TTL-guarded) so the free-credit
+        # figure shown to the user matches what a charge would apply.
+        await runtime_settings.refresh(self.db)
         usage = await self.get_or_create_usage(user_id)
         free_remaining = await self.get_free_tier_remaining(user_id)
+        token_value = service_charge_service.load_rates()["token_value_ngn"]
 
         return {
-            "balance": usage.balance,
-            "lifetime_purchased": usage.lifetime_purchased,
-            "lifetime_consumed": usage.lifetime_consumed,
-            "free_tier_remaining": free_remaining,
+            "balance": float(_token_amount(usage.balance)),
+            "lifetime_purchased": int(usage.lifetime_purchased or 0),
+            "lifetime_consumed": float(_token_amount(usage.lifetime_consumed)),
+            "free_tier_remaining": float(free_remaining),
+            "free_tier_remaining_ngn": float(_token_amount(free_remaining * token_value)),
             "free_tier_month": usage.free_tier_month or datetime.utcnow().strftime("%Y-%m"),
+            "token_value_ngn": float(token_value),
         }
 
     @staticmethod

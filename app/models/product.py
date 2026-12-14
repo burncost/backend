@@ -37,6 +37,11 @@ class Product(Base):
     base_price = Column(Numeric(15, 2), nullable=False)
     discount_price = Column(Numeric(15, 2))
     discount_percentage = Column(Numeric(5, 2))
+    # Required vendor-funded discount, in Naira PER UNIT. The buyer pays
+    # `vendor price + final margin - vendor_discount` and the vendor's payout is
+    # reduced by the same amount. Validated server-side against the category's
+    # final margin (raised to the cap by pricing_service, never above it).
+    vendor_discount = Column(Numeric(15, 2), nullable=False, default=0, server_default="0")
     cost_price = Column(Numeric(15, 2))
     quantity = Column(Integer, default=0)
     low_stock_threshold = Column(Integer, default=10)

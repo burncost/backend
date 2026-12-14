@@ -232,6 +232,7 @@ CREATE TABLE IF NOT EXISTS products (
     status VARCHAR(20) DEFAULT 'draft',
     base_price NUMERIC(15,2) NOT NULL,
     discount_price NUMERIC(15,2),
+    vendor_discount NUMERIC(15,2) NOT NULL DEFAULT 0,
     discount_percentage NUMERIC(5,2),
     cost_price NUMERIC(15,2),
     quantity INTEGER DEFAULT 0,
@@ -405,6 +406,8 @@ CREATE TABLE IF NOT EXISTS order_items (
     quantity INTEGER NOT NULL,
     unit_price NUMERIC(15,2) NOT NULL,
     total_price NUMERIC(15,2) NOT NULL,
+    platform_fee NUMERIC(15,2),
+    vendor_discount NUMERIC(15,2),
     vendor_status VARCHAR(20) DEFAULT 'confirmed',
     vendor_notes TEXT,
     created_at TIMESTAMP DEFAULT NOW()

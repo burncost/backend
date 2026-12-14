@@ -41,7 +41,6 @@ from app.services.payment_service import PaymentService
 from app.models.category import Category
 from app.services import pricing_service as _pricing
 from app.services import runtime_settings as _runtime_settings
-from app.services import settlement_service as _settlement_service
 from app.services import escrow_service as _escrow
 from app.crud import promo as promo_crud
 from app.services import promo_service
@@ -456,6 +455,9 @@ async def create_order(
             "unit_price": unit_price,
             "total_price": total_price,
             "base_price": base_price,
+            # The listing's required vendor-funded discount (Naira per unit). The
+            # pricing engine clamps it to the line's final margin.
+            "vendor_discount": product.vendor_discount or 0,
         })
 
     # ── Pricing: platform margin (fee_model aware) + VAT via pricing_service ──
@@ -626,8 +628,11 @@ async def create_order(
         if agreement.agreed_order_id is None:
             agreement.agreed_order_id = order.id
 
-    # Create order items
-    for item_data in order_items:
+    # Create order items. The pricing engine returns one line per basket line in
+    # the same order, so the checkout-time platform fee and vendor-funded
+    # discount are snapshotted here and never recomputed from live config later.
+    for index, item_data in enumerate(order_items):
+        line = pricing.lines[index] if index < len(pricing.lines) else None
         order_item = OrderItem(
             order_id=order.id,
             product_id=item_data["product_id"],
@@ -637,6 +642,8 @@ async def create_order(
             quantity=item_data["quantity"],
             unit_price=item_data["unit_price"],
             total_price=item_data["total_price"],
+            platform_fee=float(line.client_fee) if line is not None else None,
+            vendor_discount=float(line.vendor_discount) if line is not None else None,
         )
         db.add(order_item)
 
@@ -952,12 +959,15 @@ async def get_order_pricing(
     await _runtime_settings.refresh(db)
 
     category_by_product = {}
+    discount_by_product = {}
     product_ids = [i.product_id for i in order.items if i.product_id]
     if product_ids:
         rows = (await db.execute(
-            select(Product.id, Product.category_id).where(Product.id.in_(product_ids))
+            select(Product.id, Product.category_id, Product.vendor_discount)
+            .where(Product.id.in_(product_ids))
         )).all()
-        category_by_product = {str(pid): cid for pid, cid in rows}
+        category_by_product = {str(pid): cid for pid, cid, _discount in rows}
+        discount_by_product = {str(pid): discount for pid, _cid, discount in rows}
 
     items = [
         {
@@ -967,6 +977,8 @@ async def get_order_pricing(
             "quantity": i.quantity,
             "unit_price": i.unit_price,
             "total_price": i.total_price,
+            # Vendor-funded discount (Naira per unit); clamped to the line margin.
+            "vendor_discount": discount_by_product.get(str(i.product_id)) or 0,
         }
         for i in order.items
     ]
@@ -979,7 +991,6 @@ async def get_order_pricing(
         discount_amount=order.discount_amount or 0,
         promo_discount=order.promo_discount or 0,
     )
-    client_share, vendor_share = _settlement_service.margin_split()
 
     charged_subtotal = float(order.subtotal or 0)
     charged_shipping = float(order.shipping_fee or 0)
@@ -987,15 +998,24 @@ async def get_order_pricing(
     charged_discount = float(order.discount_amount or 0)
     charged_promo = float(order.promo_discount or 0)
     charged_total = float(order.total_amount or 0)
-    # The platform fee charged to the buyer is the residual per the checkout formula,
-    # adding the promo back so the fee is not understated by the promo taken off.
-    charged_platform_fee = max(
-        0.0,
-        charged_total - charged_subtotal - charged_shipping - charged_vat
-        + charged_discount + charged_promo
+    # Prefer the per-line checkout snapshots; fall back to the residual formula
+    # for historical orders that predate them.
+    snapshot_fee_total = sum(
+        float(i.platform_fee) for i in order.items if getattr(i, "platform_fee", None) is not None
+    )
+    has_fee_snapshots = any(getattr(i, "platform_fee", None) is not None for i in order.items)
+    charged_platform_fee = (
+        round(snapshot_fee_total, 2)
+        if has_fee_snapshots
+        else max(
+            0.0,
+            charged_total - charged_subtotal - charged_shipping - charged_vat
+            + charged_discount + charged_promo
+        )
     )
 
-    return {
+    current = pricing.as_dict()
+    response = {
         "order_id": str(order.id),
         "order_number": order.order_number,
         "charged": {
@@ -1007,15 +1027,27 @@ async def get_order_pricing(
             "promo_discount": round(charged_promo, 2),
             "total_amount": round(charged_total, 2),
         },
-        "current": pricing.as_dict(),
+        "current": current,
         "vat_enabled": pricing.vat_enabled,
         "vat_rate": _pricing.f2(pricing.vat_rate),
         "vat_base": pricing.vat_base,
-        "margin_split": {
-            "client_share": _pricing.f2(client_share),
-            "vendor_share": _pricing.f2(vendor_share),
-        },
     }
+
+    if not is_admin:
+        # Payout split is admin-only. A buyer sees their own platform fee, never
+        # the vendor's payout deduction or the platform's gross margin.
+        for key in ("vendor_fee", "vendor_discount_total", "platform_margin_total"):
+            current.pop(key, None)
+        current["breakdown"] = [
+            {
+                key: value
+                for key, value in line.items()
+                if key not in ("vendor_fee", "vendor_discount", "margin")
+            }
+            for line in current.get("breakdown") or []
+        ]
+
+    return response
 
 @router.get("/{order_id}/detail")
 async def get_order_detail(
@@ -1590,6 +1622,20 @@ async def update_order_status(
             status=new_status,
             location=location,
         )
+        # Billable order update SMS to the buyer (best-effort, charged per page).
+        try:
+            from app.services import sms_service
+            if order.user and order.user.phone_number:
+                await sms_service.send(
+                    db,
+                    user_id=str(order.user_id),
+                    to=order.user.phone_number,
+                    message=(f"Burncost: order {order.order_number} is now "
+                             f"{new_status.replace('_', ' ')}. {location}"),
+                    kind="order",
+                )
+        except Exception:
+            logger.warning("Delivery update SMS skipped for %s", order.order_number)
 
     return {"message": f"Order status updated to '{new_status}'", "order_id": order_id}
 
@@ -1689,6 +1735,20 @@ async def vendor_update_order(
             status=new_status,
             location=location,
         )
+        # Billable order update SMS to the buyer (best-effort, charged per page).
+        try:
+            from app.services import sms_service
+            if order.user and order.user.phone_number:
+                await sms_service.send(
+                    db,
+                    user_id=str(order.user_id),
+                    to=order.user.phone_number,
+                    message=(f"Burncost: order {order.order_number} is now "
+                             f"{new_status.replace('_', ' ')}. {location}"),
+                    kind="order",
+                )
+        except Exception:
+            logger.warning("Delivery update SMS skipped for %s", order.order_number)
 
     return {"message": f"Order updated to '{new_status}'", "order_id": order_id}
 

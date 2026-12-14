@@ -55,28 +55,6 @@ def commission_rate() -> Decimal:
     )
 
 
-def margin_split() -> tuple[Decimal, Decimal]:
-    """(client_share, vendor_share) of the platform margin, normalised to sum to 1.
-
-    `client_share` is added on top of the buyer's item subtotal; `vendor_share` is
-    deducted from the vendor's settlement payout.
-    """
-    client = runtime_settings.get_decimal(
-        "client_margin_share", _safe_decimal(getattr(settings, "CLIENT_MARGIN_SHARE", "0.40"))
-    )
-    vendor = runtime_settings.get_decimal(
-        "vendor_margin_share", _safe_decimal(getattr(settings, "VENDOR_MARGIN_SHARE", "0.60"))
-    )
-    if client < 0:
-        client = Decimal("0")
-    if vendor < 0:
-        vendor = Decimal("0")
-    total = client + vendor
-    if total <= 0:
-        return Decimal("1"), Decimal("0")
-    return client / total, vendor / total
-
-
 def _safe_decimal(value) -> Decimal:
     try:
         return Decimal(str(value))
@@ -104,9 +82,9 @@ class SettlementService:
         for the same order.
 
         `gross_amount` is the captured amount; `gateway_fee` and `commission_amount`
-        reduce it to `net_amount`. `vendor_margin` is the vendor's share of the
-        platform margin (see `margin_split()`) and is deducted from the payout
-        because the buyer was not charged that portion at checkout.
+        reduce it to `net_amount`. `vendor_margin` is the vendor-funded discount
+        deducted from the payout because the buyer paid that portion less at
+        checkout (see `pricing_service.vendor_margin_for_items`).
         """
         if not is_enabled():
             return None

@@ -258,6 +258,10 @@ class Settings(BaseSettings):
     ENABLE_REGISTRATION: bool = True
     ENABLE_VENDOR_REGISTRATION: bool = True
     ENABLE_PAYMENT_GATEWAY: bool = True
+    # DEPRECATED - no longer read. Outbound SMS is now gated by (1) the admin
+    # runtime setting `sms_notifications_enabled` (Admin > Settings > Notifications)
+    # and (2) each account's own `sms_notifications` preference. Kept only so an
+    # existing .env does not fail validation; safe to delete from the env file.
     ENABLE_SMS_NOTIFICATIONS: bool = True
     ENABLE_EMAIL_NOTIFICATIONS: bool = True
     ENABLE_AI_BOQ_GENERATION: bool = True
@@ -298,19 +302,40 @@ class Settings(BaseSettings):
         {"tokens": 200, "price_ngn": 60_000, "price_per_token": 300},
     ]
 
+    # ── Naira-denominated per-action charges ────────────────────────────────
+    # Admins configure what an action costs in Naira; the backend converts the
+    # amount to tokens at `TOKEN_VALUE_NGN`. Defaults preserve the original
+    # economics at ₦500/token:
+    #   manual BOQ ₦500 -> 1.0 token, drawing ₦500/page, PDF ₦500,
+    #   Excel/Word/CSV ₦250 -> 0.5 token, verification ₦100/page -> 0.2 token,
+    #   SMS ₦8/page -> 0.016 token.
+    # All of these are admin-overridable at runtime through `system_settings`
+    # (Admin -> Pricing -> Service charges) and are read by
+    # `app.services.service_charge_service`.
+    TOKEN_VALUE_NGN: str = "500"
+    SMS_PRICE_PER_PAGE_NGN: str = "8"
+    BOQ_GENERATION_MANUAL_PRICE_NGN: str = "500"
+    BOQ_GENERATION_DRAWING_PRICE_PER_PAGE_NGN: str = "500"
+    BOQ_VERIFICATION_PRICE_PER_PAGE_NGN: str = "100"
+    EXPORT_PDF_PRICE_NGN: str = "500"
+    EXPORT_EXCEL_PRICE_NGN: str = "250"
+    EXPORT_DOCX_PRICE_NGN: str = "250"
+    EXPORT_CSV_PRICE_NGN: str = "250"
+    # Free tier is a monthly Naira credit applied before the wallet is debited.
+    FREE_TIER_ENABLED: bool = True
+    FREE_TIER_MONTHLY_CREDIT_NGN: str = "1000"
+
     # ── Pricing: platform-margin infusion + VAT ─────────────────────────────
     # Margin is charged on the EFFECTIVE selling price (the discounted price when
     # one exists) per category, using the category's `fee_model`:
     #   percentage -> total_price x platform_margin%        (platform_margin = %)
     #   fixed      -> fee_fixed x quantity                  (fee_fixed    = NGN)
     #   service    -> treated as `percentage`
-    # The margin is shared between the buyer (added on top of the item subtotal)
-    # and the vendor (deducted from the settlement payout). The two shares must
-    # sum to 1.0. These are the config-level fallbacks; admins can override them
-    # at runtime through the `system_settings` table (see app.services.runtime_settings).
-    CLIENT_MARGIN_SHARE: str = "0.40"
-    VENDOR_MARGIN_SHARE: str = "0.60"
-
+    # There is ONE platform margin: its full value is earned by the platform.
+    # The buyer pays `final margin - listing.vendor_discount`, and the same
+    # vendor-funded discount is deducted from the supplier's payout. The legacy
+    # client/vendor revenue-share settings are intentionally gone; existing
+    # `system_settings` rows are left untouched but are no longer read.
     # VAT is admin-switchable. `VAT_RATE` is a percentage (7.5 = 7.5%).
     # `VAT_BASE` selects what VAT is charged on:
     #   "subtotal_plus_margin" -> (subtotal + platform_fee)   [default]
@@ -318,6 +343,17 @@ class Settings(BaseSettings):
     VAT_ENABLED: bool = True
     VAT_RATE: str = "7.5"
     VAT_BASE: str = "subtotal_plus_margin"
+
+    # Final platform margin = the category's configured margin x this multiplier.
+    # `platform_margin` stays a PERCENT (3.00 = 3%), so 3% x 1.5 = 4.5% charged;
+    # a `fixed` category's Naira fee is multiplied the same way (200 -> 300).
+    # Admin-overridable at runtime through `system_settings` (`margin_multiplier`).
+    MARGIN_MULTIPLIER: str = "1.5"
+
+    # Burncost commission withheld from an independent driver's delivery payout.
+    # A PERCENT of the delivery fee (5 = 5%), admin-editable at runtime via
+    # /admin/settlements/config (`driver_commission_percent`). 0 = none withheld.
+    DRIVER_COMMISSION_PERCENT: str = "0"
 
     # ── Settlement & disbursement (Phase 5) ─────────────────────────────────
     # Master switch for settlement accrual + vendor payouts. OFF by default so

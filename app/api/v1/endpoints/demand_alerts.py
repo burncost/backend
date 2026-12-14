@@ -6,7 +6,7 @@ from datetime import datetime
 from uuid import UUID
 
 from app.core.database import get_db
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, get_optional_user
 from app.models.user import User
 from app.models.vendor import Vendor
 from app.models.negotiation import Negotiation, NegotiationAuditEntry
@@ -18,7 +18,7 @@ from app.services import demand_broadcast_service as demand_broadcast
 router = APIRouter()
 
 
-def _alert_dict(alert: DemandAlert) -> dict:
+def _alert_dict(alert: DemandAlert, viewer_id=None) -> dict:
     return {
         "id": str(alert.id),
         "item_description": alert.item_description,
@@ -35,6 +35,11 @@ def _alert_dict(alert: DemandAlert) -> dict:
         "agreed_price": float(alert.agreed_price) if alert.agreed_price is not None else None,
         "agreed_at": alert.agreed_at.isoformat() if alert.agreed_at else None,
         "agreed_by": alert.agreed_by,
+        # Needed by the UI to show the paid "SMS vendors" action to the owner.
+        "requested_by": str(alert.requested_by) if alert.requested_by else None,
+        "is_owner": bool(
+            viewer_id and alert.requested_by and str(alert.requested_by) == str(viewer_id)
+        ),
         "created_at": alert.created_at.isoformat() if alert.created_at else None,
     }
 
@@ -78,9 +83,13 @@ async def create_demand_alert(
 @router.get("/")
 async def list_demand_alerts(
     city: str = None,
+    current_user=Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ):
     """List open demand alerts (optionally filtered by city).
+
+    Public read; when a session is present each alert also carries ``is_owner``
+    so the UI can offer the owner the paid "SMS vendors" action.
 
     An alert now stays open until a buyer and a vendor agree a price (or an admin
     closes it). The 48h cutoff is retained only at its frozen release value, so
@@ -97,7 +106,8 @@ async def list_demand_alerts(
         # Case/whitespace-insensitive so "Abuja" matches a vendor's stored "abuja ".
         query = query.where(func.lower(func.trim(DemandAlert.city)) == func.lower(city.strip()))
     rows = (await db.execute(query)).scalars().all()
-    return {"alerts": [_alert_dict(a) for a in rows]}
+    viewer_id = getattr(current_user, "id", None)
+    return {"alerts": [_alert_dict(a, viewer_id) for a in rows]}
 
 
 @router.get("/{alert_id}/bids")
@@ -349,3 +359,89 @@ async def accept_demand_bid(
         "status": alert.status,
         "rejected_bids": len(siblings),
     }
+
+
+@router.post("/{alert_id}/sms-vendors")
+async def sms_vendors_about_demand(
+    alert_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Text the vendors whose catalogue matches this demand.
+
+    Billable: every message is charged to the caller at the admin-set price per
+    160-character page, so the response reports what was actually sent and what
+    it cost. The in-app alerts are not re-sent here - this only adds reach.
+    """
+    alert = (await db.execute(
+        select(DemandAlert).where(DemandAlert.id == alert_id)
+    )).scalar_one_or_none()
+    if not alert:
+        raise HTTPException(404, "Demand alert not found")
+    if alert.requested_by is None or str(alert.requested_by) != str(current_user.id):
+        if current_user.role not in ["admin", "super_admin"]:
+            raise HTTPException(403, "Only the buyer who raised this demand can text vendors")
+    if (alert.status or "") in ("closed", "agreed"):
+        raise HTTPException(400, "This demand request has been closed")
+
+    from app.services import service_charge_service as charges
+    from app.services import sms_service
+
+    if not sms_service.enabled():
+        raise HTTPException(400, "SMS notifications are disabled on this platform")
+
+    # The buyer decides: nothing is sent or charged unless their own Settings
+    # toggle is on (the vendor recipients consent separately).
+    if not await sms_service.user_enabled(db, current_user.id):
+        raise HTTPException(
+            400,
+            "Turn on SMS notifications in Settings to text vendors - "
+            "each message is charged to your wallet.",
+        )
+
+    message = demand_broadcast.sms_text_for_demand(
+        {
+            "description": alert.item_description,
+            "quantity": float(alert.quantity_needed) if alert.quantity_needed is not None else None,
+            "unit": alert.unit,
+        },
+        alert.city or "",
+    )
+    phones = await demand_broadcast.vendor_contact_numbers(db, alert.item_description)
+    if not phones:
+        # Nothing to charge, so no wallet is touched: same shape, empty result.
+        return {
+            "recipients": 0,
+            "sent": 0,
+            "failed": 0,
+            "skipped": 0,
+            "pages": 0,
+            "price_ngn": 0.0,
+            "tokens": 0.0,
+            "reason": "no_recipient",
+            "message": (
+                "No vendor can be texted for this demand yet - either no "
+                "matching number, or those vendors turned SMS off."
+            ),
+        }
+
+    result = await sms_service.send_bulk(
+        db,
+        user_id=str(current_user.id),
+        recipients=phones,
+        message=message,
+        limit=min(len(phones), sms_service.MAX_BROADCAST_RECIPIENTS),
+    )
+    if result["sent"] == 0 and result.get("reason") == "insufficient_tokens":
+        quote_result = charges.quote("sms", pages=charges.sms_pages(message))
+        raise HTTPException(402, charges.insufficient_detail(quote_result))
+    if result["sent"] == 0 and result.get("reason") == "user_disabled":
+        raise HTTPException(
+            400,
+            "SMS notifications are turned off for your account - enable them in Settings.",
+        )
+    if result["sent"] == 0 and result.get("reason") == "disabled":
+        # Platform-wide switch is off: nothing was charged, so report rather than raise.
+        result["message"] = "SMS delivery is switched off platform-wide by an administrator."
+    result["recipients"] = len(phones)
+    return result

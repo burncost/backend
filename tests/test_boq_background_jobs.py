@@ -111,7 +111,7 @@ def test_queued_task_verifies_off_the_request_thread(tmp_path, monkeypatch):
 
     recorded = {}
 
-    async def fake_runner(db, job_id, path, filename, city="Abuja", user_id=""):
+    async def fake_runner(db, job_id, path, filename, city="Abuja", user_id="", charged_tokens=0.0):
         recorded.update({"job_id": job_id, "filename": filename, "city": city})
         return {"boq_id": "boq-9"}
 

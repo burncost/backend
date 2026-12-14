@@ -35,11 +35,13 @@ MANAGED_KEYS: tuple[str, ...] = (
     "settlement_commission_rate",
     "payout_primary_gateway",
     "payout_backup_gateway",
-    "client_margin_share",
-    "vendor_margin_share",
     "vat_enabled",
     "vat_rate",
     "vat_base",
+    # Pricing: final margin = configured margin x this multiplier (1.5 default).
+    "margin_multiplier",
+    # Driver logistics commission (percent of the delivery fee).
+    "driver_commission_percent",
     # Security: password policy
     "password_complexity",
     "password_expiration",
@@ -61,6 +63,20 @@ MANAGED_KEYS: tuple[str, ...] = (
     "alert_price",
     "alert_escrow",
     "alert_dispute",
+    # Naira-denominated per-action charges (Admin -> Pricing -> Service charges)
+    "token_value_ngn",
+    "sms_price_per_page_ngn",
+    "boq_generation_manual_price_ngn",
+    "boq_generation_drawing_price_per_page_ngn",
+    "boq_verification_price_per_page_ngn",
+    "export_pdf_price_ngn",
+    "export_excel_price_ngn",
+    "export_docx_price_ngn",
+    "export_csv_price_ngn",
+    "free_tier_enabled",
+    "free_tier_monthly_credit_ngn",
+    # Platform kill switch for paid SMS (each account still opts in from Settings).
+    "sms_notifications_enabled",
 )
 
 #: How long a cached snapshot stays valid before the next `refresh()` re-reads.
@@ -77,11 +93,12 @@ def _defaults() -> dict[str, object]:
         "settlement_commission_rate": getattr(settings, "SETTLEMENT_COMMISSION_RATE", "0.0"),
         "payout_primary_gateway": getattr(settings, "PAYOUT_PRIMARY_GATEWAY", "paystack"),
         "payout_backup_gateway": getattr(settings, "PAYOUT_BACKUP_GATEWAY", "monnify"),
-        "client_margin_share": getattr(settings, "CLIENT_MARGIN_SHARE", "0.40"),
-        "vendor_margin_share": getattr(settings, "VENDOR_MARGIN_SHARE", "0.60"),
         "vat_enabled": getattr(settings, "VAT_ENABLED", True),
         "vat_rate": getattr(settings, "VAT_RATE", "7.5"),
         "vat_base": getattr(settings, "VAT_BASE", "subtotal_plus_margin"),
+        # Final margin multiplier + driver commission (percent of delivery fee).
+        "margin_multiplier": getattr(settings, "MARGIN_MULTIPLIER", "1.5"),
+        "driver_commission_percent": getattr(settings, "DRIVER_COMMISSION_PERCENT", "0"),
         # ── Admin security toggles (Admin → Settings → Security) ────────────
         # `password_attempts` defaults ON: the Redis lockout is already always-on
         # today, so defaulting it OFF would silently weaken login protection.
@@ -104,6 +121,32 @@ def _defaults() -> dict[str, object]:
         "alert_price": getattr(settings, "ALERT_PRICE", True),
         "alert_escrow": getattr(settings, "ALERT_ESCROW", True),
         "alert_dispute": getattr(settings, "ALERT_DISPUTE", True),
+        # ── Naira-denominated service charges ──────────────────────────────
+        # The token value converts an admin-set ₦ price into tokens. The rest
+        # are the published prices charged by `service_charge_service`.
+        "token_value_ngn": getattr(settings, "TOKEN_VALUE_NGN", "500"),
+        "sms_price_per_page_ngn": getattr(settings, "SMS_PRICE_PER_PAGE_NGN", "8"),
+        "boq_generation_manual_price_ngn": getattr(
+            settings, "BOQ_GENERATION_MANUAL_PRICE_NGN", "500"
+        ),
+        "boq_generation_drawing_price_per_page_ngn": getattr(
+            settings, "BOQ_GENERATION_DRAWING_PRICE_PER_PAGE_NGN", "500"
+        ),
+        "boq_verification_price_per_page_ngn": getattr(
+            settings, "BOQ_VERIFICATION_PRICE_PER_PAGE_NGN", "100"
+        ),
+        "export_pdf_price_ngn": getattr(settings, "EXPORT_PDF_PRICE_NGN", "500"),
+        "export_excel_price_ngn": getattr(settings, "EXPORT_EXCEL_PRICE_NGN", "250"),
+        "export_docx_price_ngn": getattr(settings, "EXPORT_DOCX_PRICE_NGN", "250"),
+        "export_csv_price_ngn": getattr(settings, "EXPORT_CSV_PRICE_NGN", "250"),
+        "free_tier_enabled": getattr(settings, "FREE_TIER_ENABLED", True),
+        "free_tier_monthly_credit_ngn": getattr(
+            settings, "FREE_TIER_MONTHLY_CREDIT_NGN", "1000"
+        ),
+        # Paid SMS is on by default: the account holder's own Settings toggle is
+        # what decides whether a message is sent/charged. Admins can stop all of
+        # it from Admin -> Settings without touching .env.
+        "sms_notifications_enabled": True,
     }
 
 

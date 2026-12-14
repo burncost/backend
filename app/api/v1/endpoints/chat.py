@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from app.core.database import get_db
 from app.core.ratelimit import rate_limit
-from app.schemas.chat import ChatRequest, ChatResponse
+from app.schemas.chat import ActionButton, ChatRequest, ChatResponse
 from app.services.chat_service import ChatService
 from app.models.user import User, UserProfile
 
@@ -87,7 +87,16 @@ async def chat_endpoint(
                     "Purchasing tokens raises your limit - or wait for the next month to continue."
                 ),
                 conversation_id=request.conversation_id or "",
-                action="signup_required",
+                # Signed-in but out of messages: never ask for an account - offer
+                # tokens, the only thing that raises a monthly limit.
+                action=None,
+                actions=[
+                    ActionButton(
+                        label="Buy Tokens",
+                        type="buy_tokens",
+                        data={"path": "/dashboard/tokens"},
+                    )
+                ],
             )
         await token_service.increment_chat_messages(user_id)
     else:

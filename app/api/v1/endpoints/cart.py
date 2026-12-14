@@ -12,6 +12,7 @@ from app.models.vendor import Vendor
 from app.api.deps import get_current_user
 from app.schemas.cart import CartItemCreate, CartItemUpdate, CartResponse, CartItemResponse
 from app.models.negotiation import Negotiation
+from app.services import pricing_service
 # Single source of truth for per-transaction agreed prices, so the cart quotes
 # exactly what `orders.create` will charge. orders.py does not import this module,
 # so there is no import cycle.
@@ -85,6 +86,16 @@ async def get_cart(
             image_urls = [im.image_url for im in sorted_imgs if im.image_url]
             image_url = image_urls[0] if image_urls else None
 
+        # Builder-facing unit price for this line: vendor price + final margin -
+        # vendor discount, computed by the pricing engine so the cart shows exactly
+        # what checkout will charge (never a client-side re-derivation).
+        fee = pricing_service.fee_from_category_row(product.category if product else None)
+        builder = pricing_service.builder_pricing_fields(
+            (product.discount_price or product.base_price) if product else 0,
+            fee,
+            getattr(product, "vendor_discount", 0) if product else 0,
+        )
+
         cart_items.append({
             "id": str(item.id),
             "product_id": str(item.product_id),
@@ -134,6 +145,10 @@ async def get_cart(
                 else None
             ),
             "is_verified": product.is_verified if product else False,
+            # Builder-facing pricing (see the comment above): `builder_price` is
+            # the per-unit figure the buyer pays; `final_margin` is the cap the
+            # vendor discount was validated against.
+            **builder,
         })
 
     return {"items": cart_items}

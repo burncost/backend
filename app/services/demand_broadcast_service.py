@@ -31,6 +31,7 @@ from app.models.demand_alert import DemandAlert
 from app.models.negotiation import Negotiation, NegotiationCounterOffer
 from app.models.notification import Notification
 from app.models.product import Product, ProductStatus
+from app.models.user import User, UserProfile
 from app.models.vendor import Vendor
 
 logger = logging.getLogger(__name__)
@@ -267,6 +268,93 @@ async def _match_vendors(
     return (await pg_db.execute(stmt)).scalars().all()
 
 
+def sms_text_for_demand(line: Dict[str, Any], city: str) -> str:
+    """One-page demand text a vendor can act on without opening the app."""
+    description = str(line.get("description") or "Material").strip()
+    unit = str(line.get("unit") or "").strip()
+    try:
+        quantity = f"{float(line['quantity']):g}" if line.get("quantity") else ""
+    except (TypeError, ValueError):
+        quantity = ""
+    wanted = f"{quantity}{(' ' + unit) if unit else ''} ".lstrip() if quantity else ""
+    return (
+        f"Burncost demand: {wanted}{description} in {city}. "
+        "Quote on your supplier dashboard."
+    )
+
+
+async def vendor_contact_numbers(
+    pg_db: AsyncSession, description: str, limit: int = _MAX_VENDORS_PER_LINE
+) -> List[str]:
+    """Phone numbers of the vendors a line would be broadcast to.
+
+    `Vendor` has no phone column - the number lives on the owner's `User` row,
+    which is exactly who the SMS must reach. A vendor who switched SMS off in
+    Settings is skipped: their account decides, not the requester's.
+    """
+    from app.services import sms_service
+
+    vendors = await _match_vendors(pg_db, description, limit)
+    user_ids = [v.user_id for v in vendors if v.user_id]
+    if not user_ids:
+        return []
+    rows = (
+        await pg_db.execute(
+            select(User.id, User.phone_number, UserProfile.notification_preferences)
+            .outerjoin(UserProfile, UserProfile.user_id == User.id)
+            .where(User.id.in_(user_ids), User.phone_number.isnot(None))
+        )
+    ).all()
+    numbers: List[str] = []
+    for row in rows:
+        phone = str(row[1]).strip() if row[1] else ""
+        if not phone:
+            continue
+        prefs = row[2] if len(row) > 2 else None
+        if not sms_service.preference_allows(prefs):
+            continue
+        numbers.append(phone)
+    return numbers
+
+
+async def _sms_new_demand_lines(
+    pg_db: AsyncSession,
+    requester: uuid.UUID,
+    lines: List[Dict[str, Any]],
+    city: str,
+) -> None:
+    """Text the vendors matched to freshly created demand alerts.
+
+    Billable: the requester pays the admin-set price per SMS page. Best-effort -
+    the in-app notifications were already written, so a missing balance or an
+    SMS outage never fails the broadcast.
+    """
+    try:
+        from app.services import sms_service
+
+        if not sms_service.enabled():
+            return
+        remaining = sms_service.MAX_BROADCAST_RECIPIENTS
+        for line in lines:
+            if remaining <= 0:
+                break
+            phones = await vendor_contact_numbers(pg_db, line["description"])
+            if not phones:
+                continue
+            outcome = await sms_service.send_bulk(
+                pg_db,
+                user_id=str(requester),
+                recipients=phones,
+                message=sms_text_for_demand(line, city),
+                limit=remaining,
+            )
+            remaining -= int(outcome.get("sent") or 0)
+            if outcome.get("reason") in ("insufficient_tokens", "user_disabled"):
+                break
+    except Exception as exc:  # a paid broadcast must never fail the BOQ run
+        logger.warning("Demand SMS skipped: %s", exc)
+
+
 async def _next_negotiation_number(pg_db: AsyncSession, prefix: str) -> str:
     count = (await pg_db.execute(select(func.count(Negotiation.id)))).scalar() or 0
     return f"{prefix}-{datetime.utcnow().strftime('%Y%m%d')}-{count + 1:06d}"
@@ -474,6 +562,10 @@ async def broadcast_boq_demand(
     if not normalised:
         return summary
 
+    # Lines that produced a *new* alert: only those notify vendors, so only
+    # those are worth a paid SMS (a regenerated bill must not re-text them).
+    new_lines: List[Dict[str, Any]] = []
+
     for line in normalised:
         try:
             existing = await _open_alert_for(pg_db, requester, line)
@@ -488,6 +580,7 @@ async def broadcast_boq_demand(
             if alert is None:
                 continue
             summary["alerts_created"] += 1
+            new_lines.append(line)
             if not match_vendors:
                 continue
             vendors = await _match_vendors(pg_db, line["description"])
@@ -505,6 +598,11 @@ async def broadcast_boq_demand(
         await pg_db.commit()
     except Exception as exc:
         logger.warning("Failed to commit demand broadcast: %s", exc)
+
+    if new_lines and match_vendors:
+        # After the commit: the in-app notifications are already durable, so the
+        # paid SMS pass can only add reach, never lose the broadcast.
+        await _sms_new_demand_lines(pg_db, requester, new_lines, city)
 
     if summary["alerts_created"]:
         logger.info(

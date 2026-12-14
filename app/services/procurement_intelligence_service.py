@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 
 from app.services.price_service import LIVE_SOURCE, PROMOTED_SOURCE, normalize_state
+from app.services.online_average_prices import normalize_unit
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,14 @@ logger = logging.getLogger(__name__)
 _VERIFIED_OFFERS_CACHE: Dict[tuple, tuple] = {}
 _VERIFIED_OFFERS_TTL = 60
 _VERIFIED_OFFERS_LOCK = asyncio.Lock()
+
+# Market benchmark (the Nigerian-market side of a comparison): a live online
+# price search is an external call, so a benchmark is cached per query for a few
+# minutes and reused by follow-up questions instead of paying twice.
+_MARKET_BENCHMARK_CACHE: Dict[tuple, tuple] = {}
+_MARKET_BENCHMARK_TTL = 600
+_MARKET_BENCHMARK_LOCK = asyncio.Lock()
+
 
 # Generic words that carry no material identity: they must not be the only reason
 # a rate matches (otherwise "sheet" would match a PVC Ceiling Sheet for a
@@ -86,106 +95,164 @@ class ProcurementIntelligenceService:
     # ── Comparison ─────────────────────────────────────────────────────────
 
     async def compare_prices(
-        self, description: str, quantity: float = 1.0, city: str = "Abuja"
+        self,
+        description: str,
+        quantity: float = 1.0,
+        city: str = "Abuja",
+        unit: Optional[str] = None,
+        include_market: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """
-        Compare verified DB offers for a material.
-        Returns offers with unit price, total procurement cost (incl. shipping),
-        and provenance. Falls back to a clearly-flagged ai_estimate when no
-        verified DB price exists.
+        """Compare Burncost prices against the current Nigerian market.
+
+        Burncost side, always preferred and tried in this order:
+          1. verified material_rates offers for the requested location,
+          2. the same material's verified rates in other states (labelled),
+          3. the cheapest sellable product catalogue listing (verified).
+        Market side - a benchmark, never a Burncost price:
+          4. current best price found online (live search, budgeted),
+          5. observed online average reference (offline, deterministic).
+        A flagged AI estimate is returned only when nothing above priced the
+        item, and it is marked insufficient_data so no surface calls it real.
+
+        The live market search is an external call, so it only runs when
+        Burncost has no price yet or the caller asks for it (`include_market` -
+        the shopper asked to compare against market prices).
         """
         from app.services.price_service import PriceService
 
-        # Verified DB offers from material_rates.
+        price_service = PriceService(pg_db=self.pg_db)
+        resolved_unit = unit or None
+        offers: List[Dict[str, Any]] = []
+        burncost_source: Optional[str] = None
+        requested_city: Optional[str] = None
+
+        # 1-2. material_rates: local first, then other states (clearly labelled).
         verified = await self._verified_offers(description, city)
         if verified:
             offers = self._enrich_offers(verified, quantity)
-            return {
-                "source": "database",
-                "verified": True,
-                "description": description,
-                "city": city,
-                "quantity": quantity,
-                "offers": offers,
-                "best_price": min(o["total_procurement_cost"] for o in offers),
-                "explanation": (
-                    f"{len(offers)} verified DB offer(s) for '{description}' in {city}. "
-                    "Total procurement cost includes shipping."
-                ),
-            }
+            burncost_source = "database"
+        else:
+            elsewhere = await self._verified_offers_other_states(description, city)
+            if elsewhere:
+                offers = self._enrich_offers(elsewhere, quantity)
+                burncost_source = "database_other_location"
+                requested_city = city
 
-        # No rate for the requested location: fall back to the same material's
-        # verified rates in other states. They are clearly labelled so the model
-        # can never present another location's price as the user's local price.
-        elsewhere = await self._verified_offers_other_states(description, city)
-        if elsewhere:
-            offers = self._enrich_offers(elsewhere, quantity)
-            states = sorted({str(o.get("city")) for o in offers if o.get("city")})
-            return {
-                "source": "database_other_location",
+        # 3. A product catalogue listing is a verified Burncost price too, and it
+        #    carries the product id the chat links to.
+        if not offers:
+            catalogue = await price_service.get_catalogue_rate(description, city, resolved_unit)
+            if catalogue:
+                resolved_unit = resolved_unit or catalogue.get("unit") or None
+                offers = self._enrich_offers([await self._catalogue_offer(catalogue)], quantity)
+                burncost_source = catalogue.get("price_source") or "product_catalogue"
+
+        resolved_unit = resolved_unit or (offers[0].get("unit") if offers else None)
+
+        # 4-5. Market benchmark: only when nothing of ours can be quoted, or the
+        #      shopper explicitly asked to compare with the market.
+        market = await self._market_benchmark(description, city, resolved_unit) if (
+            include_market or not offers
+        ) else None
+
+        if offers:
+            result: Dict[str, Any] = {
+                "source": burncost_source or "database",
                 "verified": True,
-                "other_location": True,
-                "requested_city": city,
                 "description": description,
                 "city": city,
                 "quantity": quantity,
+                "unit": resolved_unit,
                 "offers": offers,
-                "best_price": min(o["total_procurement_cost"] for o in offers),
-                "explanation": (
-                    f"No verified price for '{description}' in {city}. Verified rate(s) "
-                    f"available in {', '.join(states)} - always name that location when "
+                "burncost_offers": offers,
+                "best_price": min(float(o.get("total_procurement_cost") or 0) for o in offers),
+            }
+            if burncost_source == "database_other_location":
+                states = sorted({str(o.get("city")) for o in offers if o.get("city")})
+                result["other_location"] = True
+                result["requested_city"] = requested_city or city
+                explanation = (
+                    f"No verified price for '{description}' in {requested_city or city}. Verified "
+                    f"rate(s) available in {', '.join(states)} - always name that location when "
                     "quoting the price."
-                ),
-            }
-
-        # DB-less fallbacks, tried in order: the product catalogue/market rates
-        # this service already had a session for, then the current best online
-        # price, then the observed online average price, then a flagged AI
-        # estimate. Only the first two are ever presented as verified.
-        estimate = await PriceService(pg_db=self.pg_db).get_rate(description, city)
-        if estimate:
-            unit = float(estimate["rate"])
-            total = round(quantity * unit, 2)
-            fallback_source = (
-                estimate.get("price_source") or estimate.get("source") or "ai_estimate"
-            )
-            if fallback_source == PROMOTED_SOURCE:
-                explanation = (
-                    f"BurnCost does not currently have a vendor-verified price for "
-                    f"'{description}' in {city}. The figure shown is an online average "
-                    "price so a total can still be computed. A demand "
-                    "alert will be raised for suppliers to provide real prices."
                 )
-            elif fallback_source == LIVE_SOURCE:
+            elif burncost_source not in ("database", "database_other_location"):
+                first = offers[0]
+                result["price_basis"] = first.get("price_basis") or "Vendor catalogue price"
                 explanation = (
-                    f"BurnCost does not currently have a vendor-verified price for "
-                    f"'{description}' in {city}. The figure shown is the current best "
-                    "price found online so a total can still be computed. "
-                    "A demand alert will be raised for suppliers to provide real prices."
+                    f"'{description}' is listed on Burncost at "
+                    f"\u20a6{float(first.get('rate') or 0):,.0f} per {first.get('unit') or 'unit'} "
+                    "- a verified vendor catalogue price, not an estimate."
                 )
             else:
                 explanation = (
-                    f"BurnCost does not currently have a verified price for '{description}' "
-                    f"in {city}. The figure shown is an AI estimate so a "
-                    "total can still be computed. A demand alert will be raised for "
-                    "suppliers to provide real prices."
+                    f"{len(offers)} verified Burncost offer(s) for '{description}' in {city}. "
+                    "Total procurement cost includes shipping."
                 )
+            result["explanation"] = explanation + self._market_note(market)
+            return self._with_market(result, offers, market)
+
+        # Nothing of ours priced it. A market figure (indicative, not ours) still
+        # answers the question honestly; only then a clearly-flagged estimate.
+        if market:
+            total = round(quantity * float(market["rate"]), 2)
+            source_name = (
+                market.get("source_name") or market.get("price_basis") or "the Nigerian market"
+            )
             return {
-                "source": fallback_source,
+                "source": market.get("source") or "online_market",
+                "description": description,
+                "city": city,
+                "quantity": quantity,
+                "unit": market.get("unit") or resolved_unit,
+                "offers": [{
+                    "rate": market["rate"],
+                    "unit": market.get("unit") or resolved_unit,
+                    "product_name": market.get("product_name") or description,
+                    "price_source": market.get("source") or "online_market",
+                    "total_procurement_cost": total,
+                    "market": True,
+                }],
+                "burncost_offers": [],
+                "market_benchmark": market,
+                "market_available": True,
+                "source_name": source_name,
+                "best_price": total,
+                "insufficient_data": False,
+                "explanation": (
+                    f"Burncost has no verified price for '{description}' in {city} yet. The figure "
+                    f"shown is the current Nigerian market price from {source_name} - indicative, "
+                    "not a Burncost listing - so a total can still be computed. A demand alert "
+                    "will be raised for suppliers to provide real prices."
+                ),
+            }
+
+        estimate = await price_service.engine.get_market_rate_estimate(description, city)
+        if estimate:
+            rate = float(estimate["rate"])
+            return {
+                "source": "ai_estimate",
                 "confidence": estimate.get("confidence", 0.3),
                 "description": description,
                 "city": city,
                 "quantity": quantity,
+                "unit": estimate.get("unit", ""),
                 "offers": [{
-                    "rate": unit,
+                    "rate": rate,
                     "unit": estimate.get("unit", ""),
                     "product_name": estimate.get("product_name", description),
-                    "price_source": fallback_source,
-                    "total_procurement_cost": total,
+                    "price_source": "ai_estimate",
+                    "total_procurement_cost": round(quantity * rate, 2),
                 }],
-                "best_price": total,
+                "burncost_offers": [],
+                "market_available": False,
+                "best_price": round(quantity * rate, 2),
                 "insufficient_data": True,
-                "explanation": explanation,
+                "explanation": (
+                    f"BurnCost does not currently have a verified price for '{description}' in "
+                    f"{city}. The figure shown is an AI estimate so a total can still be computed. "
+                    "A demand alert will be raised for suppliers to provide real prices."
+                ),
             }
 
         return {
@@ -193,6 +260,8 @@ class ProcurementIntelligenceService:
             "description": description,
             "city": city,
             "offers": [],
+            "burncost_offers": [],
+            "market_available": False,
             "insufficient_data": True,
             "explanation": (
                 f"No verified DB price or estimate available for '{description}' in {city}."
@@ -291,6 +360,7 @@ class ProcurementIntelligenceService:
                     "rate": float(r.current_price),
                     "unit": r.unit,
                     "product_name": r.material_name,
+                    "product_id": str(product.id) if product else None,
                     "supplier_id": str(r.supplier_id) if r.supplier_id else None,
                     "city": r.state or state,
                     "last_verified_at": str(r.updated_at or r.verified_at or ""),
@@ -315,6 +385,165 @@ class ProcurementIntelligenceService:
             return result.scalar_one_or_none()
         except Exception:
             return None
+
+    async def _product_by_id(self, product_id: Any):
+        """Load a product row by id (for shipping/MOQ/lead time), or None."""
+        if not product_id or self.pg_db is None:
+            return None
+        try:
+            from uuid import UUID
+            from app.models.product import Product
+            result = await self.pg_db.execute(
+                select(Product).where(Product.id == UUID(str(product_id))).limit(1)
+            )
+            return result.scalar_one_or_none()
+        except Exception:
+            return None
+
+    async def _catalogue_offer(self, catalogue: Dict[str, Any]) -> Dict[str, Any]:
+        """Turn a PriceService product-catalogue hit into a verified offer row.
+
+        The catalogue price is a real vendor listing on Burncost (not an
+        estimate), and it carries the product id the chat links to.
+        """
+        product = await self._product_by_id(catalogue.get("product_id"))
+        if product is None:
+            product = await self._match_product(catalogue.get("product_name") or "")
+        return {
+            "rate": float(catalogue.get("rate") or 0),
+            "unit": catalogue.get("unit") or "",
+            "product_name": catalogue.get("product_name") or "",
+            "product_id": catalogue.get("product_id") or None,
+            "supplier_id": catalogue.get("supplier_id"),
+            "city": catalogue.get("city") or "",
+            "price_source": catalogue.get("price_source") or "product_catalogue",
+            "price_basis": catalogue.get("price_basis"),
+            "verified": True,
+            "confidence": catalogue.get("confidence", 1.0),
+            "in_stock": catalogue.get("in_stock"),
+            "last_verified_at": catalogue.get("last_verified_at"),
+            "shipping_fee": float(product.shipping_fee or 0) if product else 0.0,
+            "minimum_order_quantity": float(product.minimum_order_quantity or 1) if product else 1.0,
+            "estimated_delivery_days": int(product.estimated_delivery_days or 0) if product else 0,
+        }
+
+    async def _market_benchmark(
+        self, description: str, city: str, unit: Optional[str]
+    ) -> Optional[Dict[str, Any]]:
+        """Current Nigerian-market benchmark for a material, or None.
+
+        Live online search first (budgeted, external call), then the offline
+        observed online average. Cached per query for _MARKET_BENCHMARK_TTL so a
+        follow-up question never pays for the same search twice - misses are
+        cached too, so an unknown material cannot hammer the search provider.
+        """
+        key = ((description or "").lower(), (city or "").lower(), (unit or "").lower())
+        cached = _MARKET_BENCHMARK_CACHE.get(key)
+        if cached is not None and time.monotonic() - cached[0] < _MARKET_BENCHMARK_TTL:
+            return dict(cached[1]) if cached[1] else None
+
+        async with _MARKET_BENCHMARK_LOCK:
+            cached = _MARKET_BENCHMARK_CACHE.get(key)
+            if cached is not None and time.monotonic() - cached[0] < _MARKET_BENCHMARK_TTL:
+                return dict(cached[1]) if cached[1] else None
+
+            from app.services.price_service import PriceService
+
+            service = PriceService(pg_db=self.pg_db)
+            found: Optional[Dict[str, Any]] = None
+            try:
+                live_info = await service.get_online_market_rate(description, city, unit)
+                if live_info:
+                    found = self._market_payload(live_info, city, unit, live=True)
+                else:
+                    offline_info = service.engine.get_online_average_rate(description, city, unit)
+                    if offline_info:
+                        found = self._market_payload(offline_info, city, unit, live=False)
+            except Exception as e:
+                logger.warning(f"Market benchmark lookup failed for '{description}': {e}")
+                found = None
+            _MARKET_BENCHMARK_CACHE[key] = (time.monotonic(), found)
+            return dict(found) if found else None
+
+    @staticmethod
+    def _market_payload(
+        rate_info: Dict[str, Any], city: str, unit: Optional[str], live: bool
+    ) -> Optional[Dict[str, Any]]:
+        """Normalise a market-price payload into the chat's benchmark shape."""
+        try:
+            rate = float(rate_info.get("rate") or 0)
+        except (TypeError, ValueError):
+            return None
+        if rate <= 0:
+            return None
+        source = LIVE_SOURCE if live else PROMOTED_SOURCE
+        info_source = str(rate_info.get("price_source") or rate_info.get("source") or "")
+        if info_source in (LIVE_SOURCE, PROMOTED_SOURCE):
+            source = info_source
+        source_name = (
+            rate_info.get("source_name")
+            or rate_info.get("price_basis")
+            or ("Online market price" if live else "Online average price")
+        )
+        return {
+            "rate": round(rate, 2),
+            "unit": normalize_unit(rate_info.get("unit")) or (rate_info.get("unit") or unit or ""),
+            "product_name": rate_info.get("product_name") or "",
+            "source": source,
+            "source_name": source_name,
+            "source_url": rate_info.get("source_url") or "",
+            "price_basis": rate_info.get("price_basis") or source_name,
+            "confidence": rate_info.get("confidence"),
+            "city": rate_info.get("city") or city,
+            "verified": False,
+            "label": "Nigerian market (indicative)",
+            "fetched_at": rate_info.get("fetched_at") or "",
+        }
+
+    @staticmethod
+    def _market_savings(offers: List[Dict[str, Any]], market: Optional[Dict[str, Any]]) -> tuple:
+        """Gap between our best unit rate and the market benchmark (same unit only)."""
+        if not market or not market.get("rate"):
+            return None, None
+        market_unit = normalize_unit(market.get("unit"))
+        if not market_unit:
+            return None, None
+        comparable = [
+            float(o.get("rate") or 0)
+            for o in offers
+            if float(o.get("rate") or 0) > 0 and normalize_unit(o.get("unit")) == market_unit
+        ]
+        if not comparable:
+            return None, None
+        gap = round(float(market["rate"]) - min(comparable), 2)
+        return gap, round(gap / float(market["rate"]) * 100, 1)
+
+    @staticmethod
+    def _market_note(market: Optional[Dict[str, Any]]) -> str:
+        """One-line benchmark note appended to a Burncost answer, or ''."""
+        if not market or not market.get("rate"):
+            return ""
+        name = market.get("source_name") or "Nigerian market"
+        return (
+            f" Current Nigerian market benchmark: \u20a6{float(market['rate']):,.0f} per "
+            f"{market.get('unit') or 'unit'} ({name}, indicative - not a Burncost price)."
+        )
+
+    @classmethod
+    def _with_market(
+        cls, result: Dict[str, Any], offers: List[Dict[str, Any]], market: Optional[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """Attach the market benchmark and the saving it implies to a Burncost result."""
+        if not market:
+            return result
+        result["market_benchmark"] = market
+        result["market_available"] = True
+        result["source_name"] = market.get("source_name") or result.get("source")
+        gap, pct = cls._market_savings(offers, market)
+        if gap is not None:
+            result["savings_vs_market"] = gap
+            result["savings_pct"] = pct
+        return result
 
     # ── Price range (verified, from material_rates) ────────────────────────
 

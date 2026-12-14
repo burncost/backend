@@ -218,6 +218,31 @@ async def _apply_payment_side_effects(db, order) -> None:
     except Exception:  # pragma: no cover - defensive (money already captured)
         logger.exception("Could not open delivery bidding for %s", order.order_number)
 
+    # Billable order/payment update SMS to the buyer. Best-effort: the money is
+    # already captured, so a missing wallet balance or a Termii outage only skips
+    # the text - it never fails the confirmation.
+    try:
+        from app.services import sms_service
+
+        phone = (await db.execute(
+            select(User.phone_number).where(User.id == order.user_id)
+        )).scalar_one_or_none()
+        if phone:
+            await sms_service.send(
+                db,
+                user_id=str(order.user_id),
+                to=phone,
+                message=(f"Burncost: payment of NGN {float(order.total_amount or 0):,.0f} "
+                         f"received for order {order.order_number}. "
+                         "We'll text you when it ships."),
+                kind="payment",
+            )
+    except Exception:
+        logger.warning(
+            "Payment confirmation SMS skipped for %s",
+            getattr(order, "order_number", "?"),
+        )
+
 
 ### List payments for the current user
 @router.get("/")

@@ -135,6 +135,13 @@ class OrderItem(Base):
     quantity = Column(Integer, nullable=False)
     unit_price = Column(Numeric(15, 2), nullable=False)
     total_price = Column(Numeric(15, 2), nullable=False)
+    # Checkout snapshots so payouts/admin reporting use what was actually
+    # charged. `platform_fee` is the buyer's platform-fee share for this line and
+    # `vendor_discount` is the vendor-funded discount deducted from its payout.
+    # Nullable: historical rows predate the snapshots and fall back to the live
+    # pricing recomputation.
+    platform_fee = Column(Numeric(15, 2), nullable=True)
+    vendor_discount = Column(Numeric(15, 2), nullable=True)
     vendor_status = Column(
         SQLEnum(OrderStatus, native_enum=False, length=20,
                 values_callable=lambda e: [m.value for m in e]),

@@ -23,6 +23,9 @@ class OrderItemResponse(OrderItemBase):
     sku: str
     unit_price: Decimal
     total_price: Decimal
+    # Snapshot of the buyer's platform-fee share for this line. Vendor-funded
+    # discounts are intentionally not exposed on buyer-facing order responses.
+    platform_fee: Optional[Decimal] = None
     vendor_status: str
 
     class Config:

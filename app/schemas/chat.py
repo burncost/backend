@@ -25,6 +25,7 @@ class ActionButton(BaseModel):
     type: str  # "add_to_cart" | "checkout" | "signup" | "view_product" | "create_boq"
     #             | "compare" | "select_supplier" | "add_to_procurement"
     #             | "request_quote" | "approve_plan" | "execute_order"
+    #             | "buy_tokens"
     data: Optional[dict] = None
 
 

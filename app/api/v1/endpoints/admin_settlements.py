@@ -33,6 +33,8 @@ SETTLEMENT_SETTING_KEYS = (
     "settlement_commission_rate",
     "payout_primary_gateway",
     "payout_backup_gateway",
+    # Burncost's cut of independent-driver delivery payouts (percent of the fee).
+    "driver_commission_percent",
 )
 
 SETTLEMENT_SECTION = "settlements"
@@ -108,6 +110,8 @@ class SettlementConfigUpdate(BaseModel):
     settlement_commission_rate: float | None = Field(None, ge=0, le=1)
     payout_primary_gateway: str | None = None
     payout_backup_gateway: str | None = None
+    # Percent of a driver's delivery fee withheld by Burncost (5 = 5%).
+    driver_commission_percent: float | None = Field(None, ge=0, le=100)
 
 
 def _config_view(db_enabled: bool) -> dict:
@@ -119,6 +123,9 @@ def _config_view(db_enabled: bool) -> dict:
             "commission_rate": str(runtime_settings.get_decimal("settlement_commission_rate")),
             "payout_primary_gateway": primary,
             "payout_backup_gateway": backup,
+            "driver_commission_percent": str(
+                runtime_settings.get_decimal("driver_commission_percent")
+            ),
         },
         "gateways": [
             {"gateway": gw, "configured": gateway_configured(gw), "role": (

@@ -16,17 +16,31 @@ from app.models.user import User
 from app.models.vendor import Vendor
 from app.models.product import Product, ProductImage
 from app.models.product_favorite import ProductFavorite
+from app.services import pricing_service
 
 router = APIRouter()
 
 
-def _fav_product_dict(product: Product, vendor: Vendor, image_urls: List[str]) -> dict:
-    """Compact product summary the favourites UI needs."""
+def _fav_product_dict(
+    product: Product,
+    vendor: Vendor,
+    image_urls: List[str],
+    prices: dict,
+) -> dict:
+    """Compact product summary the favourites UI needs.
+
+    `price` is the server-computed builder price the buyer will actually pay;
+    `base_price` is the pre-discount builder price used for the struck-through
+    comparison. Never re-derive this on the client.
+    """
     return {
         "id": str(product.id),
         "name": product.name,
-        "price": float(product.discount_price if product.discount_price is not None else product.base_price or 0),
-        "base_price": float(product.base_price or 0),
+        "price": prices["builder_price"],
+        "base_price": prices["builder_regular_price"],
+        "vendor_price": prices["vendor_price"],
+        "vendor_discount": prices["vendor_discount"],
+        "final_margin": prices["final_margin"],
         "unit": product.unit_of_measure or "piece",
         "image_url": image_urls[0] if image_urls else "",
         "image_urls": image_urls,
@@ -51,6 +65,10 @@ async def list_favorites(
         .order_by(ProductFavorite.created_at.desc())
     )).all()
 
+    fees = await pricing_service.load_category_fees(
+        db, [product.category_id for _fav, product, _vendor in rows]
+    )
+
     favorites = []
     for fav, product, vendor in rows:
         image_urls = [
@@ -61,7 +79,13 @@ async def list_favorites(
                 .order_by(ProductImage.is_primary.desc(), ProductImage.display_order.asc())
             )).all()
         ]
-        item = _fav_product_dict(product, vendor, image_urls)
+        fee = pricing_service.fee_for(str(product.category_id), fees)
+        prices = pricing_service.builder_pricing_fields(
+            product.discount_price if product.discount_price is not None else product.base_price,
+            fee,
+            product.vendor_discount,
+        )
+        item = _fav_product_dict(product, vendor, image_urls, prices)
         item["favorite_id"] = str(fav.id)
         item["favorited_at"] = fav.created_at.isoformat() if fav.created_at else None
         favorites.append(item)

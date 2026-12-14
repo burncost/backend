@@ -1,7 +1,7 @@
 """
 TokenUsage model - tracks user token balance and consumption.
 """
-from sqlalchemy import Column, String, Integer, Float, DateTime, Enum as SAEnum, ForeignKey
+from sqlalchemy import Column, String, Integer, Float, DateTime, Numeric, Enum as SAEnum, ForeignKey
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.sql import func
 import uuid
@@ -24,13 +24,16 @@ class TokenUsage(Base):
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
 
-    # Balance tracking
-    balance = Column(Integer, default=0, nullable=False)
+    # Balance tracking. Numeric, not Integer: charges are set in Naira and
+    # converted at the admin token value, which yields fractional tokens
+    # (₦8 SMS / ₦500 per token = 0.016). Tokens are still *bought* in whole
+    # units, so `lifetime_purchased` remains an integer.
+    balance = Column(Numeric(14, 4), default=0, nullable=False)
     lifetime_purchased = Column(Integer, default=0, nullable=False)
-    lifetime_consumed = Column(Integer, default=0, nullable=False)
+    lifetime_consumed = Column(Numeric(14, 4), default=0, nullable=False)
 
-    # Monthly free tier tracking
-    free_tier_used_this_month = Column(Integer, default=0, nullable=False)
+    # Monthly free tier tracking (a token amount, not an action count).
+    free_tier_used_this_month = Column(Numeric(14, 4), default=0, nullable=False)
     free_tier_month = Column(String(7), nullable=True)  # "2026-07"
 
     # Server-side chat message limits (mirrors free_tier_* pattern)
@@ -48,8 +51,9 @@ class TokenTransaction(Base):
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
 
     transaction_type = Column(SAEnum(TransactionType, values_callable=lambda x: [e.value for e in x]), nullable=False)
-    amount = Column(Integer, nullable=False)  # positive for purchase, negative for consumption
-    balance_after = Column(Integer, nullable=False)
+    # Numeric so a fractional charge (e.g. 0.016 tokens for one SMS) is exact.
+    amount = Column(Numeric(14, 4), nullable=False)  # positive for purchase, negative for consumption
+    balance_after = Column(Numeric(14, 4), nullable=False)
 
     # Context
     action_type = Column(String(50), nullable=True)  # "boq_generate_manual", "export_pdf", etc.

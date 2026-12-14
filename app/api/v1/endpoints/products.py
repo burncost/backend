@@ -157,6 +157,15 @@ async def create_product(
     try:
         product_service = ProductService(db)
 
+        # Required: the vendor-funded discount that builds the buyer price.
+        # 0 is accepted (a deliberate no-discount listing) but the field must be
+        # sent, and the service caps it at the category's final margin.
+        if product_in.vendor_discount is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Vendor discount is required (enter 0 if this listing is not discounted).",
+            )
+
         # No duplicate-SKU rejection here: catalog SKUs are shared across
         # vendors, so the service suffixes the SKU (-2, -3, ...) on collision
         # and the response carries the SKU that was actually stored.
@@ -252,6 +261,18 @@ async def update_product(
                     detail=f"A product with SKU '{new_sku}' already exists. Please use a different SKU."
                 )
         
+        # A changed vendor discount is re-validated against the cap before it is
+        # written (0 is allowed; anything above the final margin is rejected).
+        if update_data.get("vendor_discount") is not None:
+            await product_service.validate_vendor_discount(
+                update_data.get("category_id", getattr(product, "category_id", None)),
+                update_data.get("discount_price")
+                or getattr(product, "discount_price", None)
+                or update_data.get("base_price")
+                or getattr(product, "base_price", None),
+                update_data.get("vendor_discount"),
+            )
+
         # Apply updates
         for field, value in update_data.items():
             setattr(product, field, value)

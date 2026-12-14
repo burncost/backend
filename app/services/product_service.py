@@ -3,6 +3,7 @@ import logging
 import re
 import uuid
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +18,7 @@ from app.models.vendor import Vendor
 from app.schemas.product import ProductCreate, ProductUpdate, ProductFilter, ProductResponse
 from app.crud import product as product_crud
 from app.config import settings
+from app.services import pricing_service
 from app.utils.image_processing import normalize_image, ImageTooLarge, UnsupportedImage
 from app.utils.storage import StorageService
 from app.core.exceptions import ConflictException
@@ -132,7 +134,69 @@ class ProductService:
         for f in ("is_featured", "is_verified"):
             if product_dict.get(f) is None:
                 product_dict[f] = False
+        if product_dict.get("vendor_discount") is None:
+            product_dict["vendor_discount"] = 0
         return product_dict
+
+    @staticmethod
+    def _apply_builder_pricing(
+        product_dict: dict,
+        fee_model: Optional[str],
+        platform_margin: Optional[Decimal],
+        fee_fixed: Optional[Decimal],
+    ) -> dict:
+        """Attach the server-computed builder price to a serialised product.
+
+        Every buyer-facing surface (marketplace card, product detail, cart) reads
+        `builder_price` from here, so the number shown is always the number
+        checkout charges: ``vendor_price + final_margin - vendor_discount``.
+        """
+        price = product_dict.get("discount_price") or product_dict.get("base_price") or 0
+        model = (fee_model or "percentage").strip().lower()
+        if model not in ("percentage", "fixed", "service"):
+            model = "percentage"
+        fee = pricing_service.CategoryFee(
+            category_id=None,
+            fee_model=model,
+            platform_margin=Decimal(str(
+                platform_margin if platform_margin is not None
+                else pricing_service.DEFAULT_MARGIN_PERCENT
+            )),
+            fee_fixed=Decimal(str(fee_fixed if fee_fixed is not None else 0)),
+        )
+        product_dict.update(pricing_service.builder_pricing_fields(
+            price, fee, product_dict.get("vendor_discount")
+        ))
+        return product_dict
+
+    async def validate_vendor_discount(
+        self, category_id: Any, unit_price: Any, vendor_discount: Any
+    ) -> None:
+        """Reject a vendor discount above the category's final per-unit margin.
+
+        `pricing_service` also clamps the discount at charge time, so this is the
+        friendly up-front error the vendor form shows - the money path stays safe
+        even if a stale client submits an over-cap figure.
+        """
+        if vendor_discount is None:
+            return
+        try:
+            discount = Decimal(str(vendor_discount))
+        except (InvalidOperation, ValueError, TypeError):
+            raise ValueError("Vendor discount must be a number.")
+        if discount < 0:
+            raise ValueError("Vendor discount cannot be negative.")
+        try:
+            fee = await pricing_service.load_category_fee(self.db, category_id)
+        except Exception:  # pragma: no cover - never block a save on a lookup
+            logger.debug("Vendor discount cap lookup skipped for category %s", category_id)
+            return
+        cap = pricing_service.unit_final_margin(unit_price, fee)
+        if discount > cap:
+            raise ValueError(
+                "Vendor discount cannot exceed the platform margin for this listing "
+                f"(₦{cap:,.2f} per unit)."
+            )
 
     async def list_products(
         self,
@@ -185,6 +249,7 @@ class ProductService:
 
         query = select(
             Product, Category.name, Category.division, Category.material_type, Brand.name,
+            Category.fee_model, Category.platform_margin, Category.fee_fixed,
             vendor_name_subq, vendor_image_subq,
         ).join(
             Category, Product.category_id == Category.id
@@ -294,7 +359,10 @@ class ProductService:
 
         products = []
         for row in rows:
-            product, category_name, category_division, category_material_type, brand_name, vendor_name, vendor_image = row
+            (
+                product, category_name, category_division, category_material_type,
+                brand_name, fee_model, platform_margin, fee_fixed, vendor_name, vendor_image,
+            ) = row
             product_dict = {
                 **product.__dict__,
                 "category": category_name,
@@ -304,7 +372,10 @@ class ProductService:
                 "vendor_name": vendor_name,
                 "vendor_image": vendor_image,
             }
-            products.append(self._coerce_product_dict(product_dict))
+            product_dict = self._coerce_product_dict(product_dict)
+            products.append(self._apply_builder_pricing(
+                product_dict, fee_model, platform_margin, fee_fixed
+            ))
 
         return {
             "products": products,
@@ -317,7 +388,10 @@ class ProductService:
     async def get_product_by_id(self, product_id: UUID) -> Optional[Dict[str, Any]]:
         """Get a single product by ID with category info, images and specs."""
         result = await self.db.execute(
-            select(Product, Category.name, Category.division, Category.material_type, Brand.name)
+            select(
+                Product, Category.name, Category.division, Category.material_type, Brand.name,
+                Category.fee_model, Category.platform_margin, Category.fee_fixed,
+            )
             .join(Category, Product.category_id == Category.id)
             .outerjoin(Brand, Product.brand_id == Brand.id)
             .options(
@@ -330,14 +404,17 @@ class ProductService:
         if not row:
             return None
 
-        product, category_name, category_division, category_material_type, brand_name = row
-        return self._coerce_product_dict({
+        (
+            product, category_name, category_division, category_material_type, brand_name,
+            fee_model, platform_margin, fee_fixed,
+        ) = row
+        return self._apply_builder_pricing(self._coerce_product_dict({
             **product.__dict__,
             "category": category_name,
             "category_division": category_division,
             "category_material_type": category_material_type,
             "brand_name": brand_name,
-        })
+        }), fee_model, platform_margin, fee_fixed)
 
     @staticmethod
     def _brand_slug(name: str) -> str:
@@ -458,6 +535,16 @@ class ProductService:
                 else:
                     raise ValueError(f"Category '{category_id}' not found")
 
+        # Vendor discount is required from the vendor write path (products.py) and
+        # is capped here against the category's final margin, so an over-cap figure
+        # can never be stored.
+        if product_data.get("vendor_discount") is not None:
+            await self.validate_vendor_discount(
+                product_data.get("category_id"),
+                product_data.get("discount_price") or product_data.get("base_price"),
+                product_data.get("vendor_discount"),
+            )
+
         product = Product(**product_data)
         self.db.add(product)
         try:
@@ -537,6 +624,18 @@ class ProductService:
                 raise ValueError(
                     f"A product with SKU '{new_sku}' already exists. Please use a different SKU."
                 )
+
+        # A changed discount is re-validated against the (possibly new) price and
+        # category, so an edit cannot sneak a discount above the margin cap.
+        if update_data.get("vendor_discount") is not None:
+            await self.validate_vendor_discount(
+                update_data.get("category_id", getattr(product, "category_id", None)),
+                update_data.get("discount_price")
+                or getattr(product, "discount_price", None)
+                or update_data.get("base_price")
+                or getattr(product, "base_price", None),
+                update_data.get("vendor_discount"),
+            )
 
         for field, value in update_data.items():
             setattr(product, field, value)

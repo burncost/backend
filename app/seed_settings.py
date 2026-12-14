@@ -4,9 +4,23 @@ Creates the `system_settings` rows the admin Pricing/Settlement screens edit, us
 the config defaults as the starting values. Existing rows are left untouched, so
 this is safe to run repeatedly and never clobbers an admin's changes.
 
-Run with: python -m app.seed_settings
+Run with: python -m app.seed_settings      (from the Backend folder)
+      or: python app/seed_settings.py       (direct path also works)
+
+`python -m app.seed_settings` is the canonical form. `python -m .\\app\\seed_settings.py`
+is rejected by Python itself ("Relative module names not supported") because a
+dotted module name with a path cannot be resolved relative to a package - that is
+a CPython rule, not a project bug.
 """
 import asyncio
+import os
+import sys
+
+# Running the file directly puts `app/` on sys.path instead of its parent, so the
+# absolute `app.*` imports below would fail. Add the Backend folder (this file's
+# parent's parent) in that case; `-m` already has it and is left untouched.
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sqlalchemy import select
 
@@ -31,15 +45,11 @@ SETTINGS: dict[str, tuple[str, str, str]] = {
         "What VAT is charged on: 'subtotal_plus_margin' or 'subtotal'.",
         "subtotal_plus_margin",
     ),
-    "client_margin_share": (
+    "margin_multiplier": (
         "pricing",
-        "Share of the platform margin charged to the buyer (0-1).",
-        "0.40",
-    ),
-    "vendor_margin_share": (
-        "pricing",
-        "Share of the platform margin deducted from the vendor payout (0-1).",
-        "0.60",
+        "Final margin multiplier: the category margin is multiplied by this "
+        "(1.5 = 3% becomes 4.5%, Naira 200 becomes 300).",
+        "1.5",
     ),
     "settlement_enabled": (
         "settlements",
@@ -50,6 +60,12 @@ SETTINGS: dict[str, tuple[str, str, str]] = {
         "settlements",
         "Extra platform commission taken at settlement as a fraction (0.05 = 5%).",
         "0.0",
+    ),
+    "driver_commission_percent": (
+        "settlements",
+        "Burncost commission withheld from driver delivery payouts, as a "
+        "percentage of the delivery fee (5 = 5%).",
+        "0",
     ),
     "payout_primary_gateway": (
         "settlements",
@@ -154,6 +170,64 @@ SETTINGS: dict[str, tuple[str, str, str]] = {
         "security",
         "Comma-separated IPs/CIDRs allowed to reach the admin console.",
         "",
+    ),
+    # ── pricing: Naira-denominated service charges ─────────────────────────
+    "token_value_ngn": (
+        "pricing",
+        "Naira value of one token (default 500). Converts every service charge "
+        "below into tokens; changing it re-prices earned and free credit.",
+        "500",
+    ),
+    "sms_price_per_page_ngn": (
+        "pricing",
+        "Price of one SMS page (160 characters) in Naira (default 8).",
+        "8",
+    ),
+    "boq_generation_manual_price_ngn": (
+        "pricing",
+        "Price of a manual (parameter) BOQ generation in Naira (default 500).",
+        "500",
+    ),
+    "boq_generation_drawing_price_per_page_ngn": (
+        "pricing",
+        "Price per drawing page for BOQ generation in Naira (default 500).",
+        "500",
+    ),
+    "boq_verification_price_per_page_ngn": (
+        "pricing",
+        "Price per bill page for uploaded-BOQ verification in Naira (default 100).",
+        "100",
+    ),
+    "export_pdf_price_ngn": (
+        "pricing",
+        "Price of a PDF BOQ export in Naira (default 500).",
+        "500",
+    ),
+    "export_excel_price_ngn": (
+        "pricing",
+        "Price of an Excel (.xlsx) BOQ export in Naira (default 250).",
+        "250",
+    ),
+    "export_docx_price_ngn": (
+        "pricing",
+        "Price of a Word (.docx) BOQ export in Naira (default 250).",
+        "250",
+    ),
+    "export_csv_price_ngn": (
+        "pricing",
+        "Price of a CSV BOQ export in Naira (default 250).",
+        "250",
+    ),
+    "free_tier_enabled": (
+        "pricing",
+        "Give every user a monthly free usage credit (true/false).",
+        "true",
+    ),
+    "free_tier_monthly_credit_ngn": (
+        "pricing",
+        "Monthly free usage credit in Naira (default 1000 = 2 tokens). Applied "
+        "before the wallet; a larger action only charges the remainder.",
+        "1000",
     ),
 }
 

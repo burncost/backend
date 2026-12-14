@@ -22,6 +22,9 @@ class ProductBase(BaseModel):
     shipping_fee: Optional[Decimal] = Field(default=0.00)
     estimated_delivery_days: Optional[int] = Field(default=5)
     free_shipping_threshold: Optional[int] = Field(default=0)
+    # Vendor-funded discount in Naira per unit. Required by the vendor write path
+    # (products.py) and capped server-side at the category's final margin.
+    vendor_discount: Optional[Decimal] = Field(default=None, ge=0)
     status: Optional[str] = None
     is_featured: Optional[bool] = False 
     weight: Optional[Decimal] = None
@@ -80,6 +83,8 @@ class ProductUpdate(BaseModel):
     minimum_order_quantity: Optional[int] = Field(None, ge=1)
     base_price: Optional[Decimal] = None
     discount_price: Optional[Decimal] = None
+    # Editable vendor discount (Naira per unit); re-validated against the cap.
+    vendor_discount: Optional[Decimal] = Field(None, ge=0)
     quantity: Optional[int] = None
     quality: Optional[str] = Field(None, max_length=50)
     status: Optional[str] = None
@@ -103,6 +108,17 @@ class ProductResponse(ProductBase):
     vendor_location: Optional[str] = None
     # Vendor opt-in: surfaced to buyers so they know negotiation is allowed.
     vendor_open_to_negotiate: Optional[bool] = None
+    # ── Builder pricing (single server-side source of truth) ────────────────
+    # `final_margin` is the per-unit Naira margin after the 1.5x multiplier (the
+    # cap for `vendor_discount`); `final_margin_percent` is the same figure as a
+    # percentage of `vendor_price`. `builder_price` is what the buyer pays:
+    # vendor_price + final_margin - vendor_discount.
+    margin_type: Optional[str] = None
+    final_margin: Optional[Decimal] = None
+    final_margin_percent: Optional[Decimal] = None
+    vendor_price: Optional[Decimal] = None
+    builder_price: Optional[Decimal] = None
+    builder_regular_price: Optional[Decimal] = None
     rating: Decimal
     view_count: int
     sales_count: int

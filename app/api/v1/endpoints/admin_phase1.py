@@ -145,7 +145,7 @@ async def admin_order_detail(order_id: UUID, current_user: dict = Depends(admin_
     # fee, the supplier's deduction and the driver split are restated here from
     # Product -> Category and the live (DB-overridable) pricing config.
     from decimal import Decimal, ROUND_HALF_UP
-    from app.api.v1.endpoints.deliveries import _DRIVER_COMMISSION_RATE
+    from app.api.v1.endpoints.deliveries import _driver_commission_rate
     from app.models.delivery import DeliveryJob
     from app.models.driver import DriverProfile
     from app.models.driver_earnings import DriverEarnings
@@ -154,7 +154,7 @@ async def admin_order_detail(order_id: UUID, current_user: dict = Depends(admin_
     from app.services import settlement_service as _settlement_service
 
     await _runtime_settings.refresh(db)
-    pricing, client_share, vendor_share = await _pricing.order_pricing_breakdown(db, order)
+    pricing = await _pricing.order_pricing_breakdown(db, order)
     breakdown = list(pricing.breakdown)
 
     # Amounts actually charged at checkout (authoritative) vs the restatement.
@@ -164,30 +164,56 @@ async def admin_order_detail(order_id: UUID, current_user: dict = Depends(admin_
     charged_discount = float(order.discount_amount or 0)
     charged_promo = float(order.promo_discount or 0)
     charged_total = float(order.total_amount or 0)
-    # The buyer's platform fee is the residual of the checkout formula, adding the
-    # promo back so the fee is not understated by the promo taken off.
-    charged_platform_fee = max(
-        0.0,
-        charged_total - charged_subtotal - charged_shipping - charged_vat
-        + charged_discount + charged_promo,
+    # New orders snapshot the buyer fee; historical orders fall back to the
+    # residual of the checkout formula (adding the promo back so the fee is not
+    # understated by the promo taken off).
+    snapshot_fee_total = sum(
+        float(i.platform_fee) for i in order.items if getattr(i, "platform_fee", None) is not None
+    )
+    has_fee_snapshots = any(getattr(i, "platform_fee", None) is not None for i in order.items)
+    charged_platform_fee = (
+        round(snapshot_fee_total, 2)
+        if has_fee_snapshots
+        else max(
+            0.0,
+            charged_total - charged_subtotal - charged_shipping - charged_vat
+            + charged_discount + charged_promo,
+        )
     )
 
     # Per-line split (aligned 1:1 with `order.items`, same order as the pricing
     # basket) so the card can show gross -> supplier deduction -> net transfer.
+    # Snapshots are what was charged; the live line is shown alongside them.
     items_out = []
     for index, i in enumerate(order.items):
         line = breakdown[index] if index < len(breakdown) else {}
         gross = float(i.total_price or 0)
-        vendor_fee = float(line.get("vendor_fee") or 0)
+        current_vendor_fee = float(line.get("vendor_fee") or 0)
+        charged_vendor_fee = (
+            float(i.vendor_discount)
+            if getattr(i, "vendor_discount", None) is not None
+            else current_vendor_fee
+        )
+        charged_line_fee = (
+            float(i.platform_fee)
+            if getattr(i, "platform_fee", None) is not None
+            else float(line.get("client_fee") or 0)
+        )
         items_out.append({
             "id": str(i.id), "product_name": i.product_name, "sku": i.sku, "quantity": i.quantity,
             "unit_price": float(i.unit_price), "total_price": gross,
             "vendor_status": i.vendor_status.value if hasattr(i.vendor_status, "value") else str(i.vendor_status),
             "fee_model": line.get("fee_model"), "margin_pct": line.get("margin_pct"),
             "fee_fixed": line.get("fee_fixed"), "margin": line.get("margin"),
-            "client_fee": line.get("client_fee"), "vendor_fee": vendor_fee,
-            "net_transfer": round(max(0.0, gross - vendor_fee), 2),
+            "client_fee": charged_line_fee, "vendor_fee": charged_vendor_fee,
+            "current_client_fee": line.get("client_fee"),
+            "current_vendor_fee": current_vendor_fee,
+            # Checkout snapshots (None on pre-snapshot historical lines).
+            "platform_fee": charged_line_fee,
+            "vendor_discount": None if getattr(i, "vendor_discount", None) is None else charged_vendor_fee,
+            "net_transfer": round(max(0.0, gross - charged_vendor_fee), 2),
         })
+    charged_vendor_fee_total = round(sum(item["vendor_fee"] for item in items_out), 2)
 
     # ── Driver leg (delivery fee -> driver payout) ─────────────────────────
     job = (await db.execute(
@@ -217,7 +243,8 @@ async def admin_order_detail(order_id: UUID, current_user: dict = Depends(admin_
         # on a vendor's fleet (paid by that vendor, so never credited here).
         # Project the same split the ledger would write.
         gross_dec = Decimal(str(delivery_fee)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        commission = (gross_dec * _DRIVER_COMMISSION_RATE).quantize(
+        commission_rate = _driver_commission_rate()
+        commission = (gross_dec * commission_rate).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
         )
         driver_commission = float(commission)
@@ -232,18 +259,20 @@ async def admin_order_detail(order_id: UUID, current_user: dict = Depends(admin_
         "driver_phone": (job.driver_phone if job else None) or getattr(order, "driver_phone", None),
         "is_fleet": bool(driver_profile and driver_profile.vendor_id),
         "delivery_fee": round(delivery_fee, 2),
-        "commission_rate": float(_DRIVER_COMMISSION_RATE),
+        "commission_rate": float(commission_rate if not earnings else _driver_commission_rate()),
         "commission_amount": round(driver_commission, 2),
         "net_amount": round(driver_net, 2),
         "earnings_status": earnings_status,
     }
 
     # ── Final split: who ends up with what ─────────────────────────────────
-    platform_fee = float(pricing.platform_fee)
-    vendor_fee_total = float(pricing.vendor_fee)
+    # Use the checkout snapshots (falling back to live pricing for historical
+    # lines) so this matches the money actually moved at escrow release.
+    platform_fee = charged_platform_fee
+    vendor_fee_total = charged_vendor_fee_total
     distribution = {
         "subtotal": round(charged_subtotal, 2),
-        # What the supplier is transferred: line totals less their margin share.
+        # What the supplier is transferred: line totals less their vendor discount.
         "supplier_net": round(charged_subtotal - vendor_fee_total, 2),
         "supplier_deduction": round(vendor_fee_total, 2),
         "platform_fee_from_buyer": round(platform_fee, 2),
@@ -289,14 +318,14 @@ async def admin_order_detail(order_id: UUID, current_user: dict = Depends(admin_
             "total_amount": round(charged_total, 2),
         },
         # Live-config restatement (see `order_pricing_breakdown`). `breakdown` is the
-        # per-product fee model/pct and it carries the client/vendor split.
+        # per-product fee model/pct; charged per-line snapshots are in `items`.
         "pricing": {
             **pricing.as_dict(),
-            "margin_split": {"client_share": float(client_share), "vendor_share": float(vendor_share)},
             # False when the admin changed fee/VAT config after this order was placed.
             "matches_current_config": (
                 abs(charged_platform_fee - float(pricing.platform_fee)) < 0.01
                 and abs(charged_vat - float(pricing.vat_amount)) < 0.01
+                and abs(charged_vendor_fee_total - float(pricing.vendor_fee)) < 0.01
             ),
         },
         "tax": {

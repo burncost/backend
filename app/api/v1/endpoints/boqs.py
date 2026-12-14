@@ -28,7 +28,7 @@ from app.services.boq_generator import BOQGenerator
 from app.services.boq_cart_service import BOQCartService
 from app.services.mitm_engine import MITMEngine
 from app.services.price_service import PriceService
-from app.services.token_service import TokenService
+from app.services import service_charge_service as service_charges
 from app.services.ai_service import AIService
 from app.services.upload_guard import inspect_upload
 from app.api.deps import get_current_user, get_optional_user
@@ -304,7 +304,7 @@ async def generate_boq_from_drawing(
     When drawing confidence is low, returns a targeted-manual-input fallback
     with the extracted geometry pre-filled so the user only confirms dimensions.
 
-    Signed-in users: full BOQ, token cost boq_generate_drawing (2), saved to DB.
+    Signed-in users: full BOQ, priced per drawing page and saved to DB.
     Anonymous users: free truncated preview (no persistence) that requires signup.
     """
     if current_user is None:
@@ -410,18 +410,20 @@ async def generate_boq_from_drawing(
             ),
         }
 
-    # ── 3. Generate (registered: token cost + persistence; guest: free teaser) ──
+    # ── 3. Generate (registered: priced charge + persistence; guest: free teaser) ──
     if current_user is not None:
-        token_service = TokenService(pg_db)
-        has_tokens = await token_service.deduct_tokens(
-            user_id=str(current_user.id),
-            action_type="boq_generate_drawing",
-            description=f"BOQ generation from drawing: {file.filename}",
+        pages = service_charges.count_document_pages(content, file.filename or "drawing.pdf")
+        has_tokens, charge = await service_charges.charge(
+            pg_db,
+            str(current_user.id),
+            "boq_generate_drawing",
+            pages=pages,
+            description=f"BOQ from drawing: {file.filename} ({pages} page(s))",
         )
         if not has_tokens:
             raise HTTPException(
                 status_code=status.HTTP_402_PAYMENT_REQUIRED,
-                detail="Insufficient tokens. Purchase more tokens or use your free tier.",
+                detail=service_charges.insufficient_detail(charge),
             )
 
     boq_generator = BOQGenerator(db, pg_db=pg_db)
@@ -489,18 +491,21 @@ async def generate_boq_from_params(
     Uses MITM enrichment + AI/template generation + price enrichment.
     Deducts tokens from user balance.
     """
-    # Check token balance
-    token_service = TokenService(pg_db)
+    # Charge the admin-set price before the (expensive) generation runs.
+    # A parameter BOQ is one billable page; drawing-derived parameters count as
+    # one drawing page because the upload was already analysed.
     action_type = "boq_generate_drawing" if request.drawing_extracted_data else "boq_generate_manual"
-    has_tokens = await token_service.deduct_tokens(
-        user_id=str(current_user.id),
-        action_type=action_type,
-        description=f"BOQ generation: {request.project_info.project_title}"
+    has_tokens, charge = await service_charges.charge(
+        pg_db,
+        str(current_user.id),
+        action_type,
+        pages=1,
+        description=f"BOQ generation: {request.project_info.project_title}",
     )
     if not has_tokens:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="Insufficient tokens. Purchase more tokens or use your free tier."
+            detail=service_charges.insufficient_detail(charge),
         )
 
     boq_generator = BOQGenerator(db)
@@ -930,6 +935,23 @@ async def upload_boq(
         )
         return _mask_verification_for_guest(guest_result)
 
+    # Bill the verification before the bill is parsed and re-priced. Page
+    # counting reads the upload itself and restores its position for the parser.
+    pages = service_charges.count_document_pages(spool, file.filename)
+    has_tokens, charge = await service_charges.charge(
+        pg_db,
+        str(current_user.id),
+        "boq_verify",
+        pages=pages,
+        description=f"BOQ verification: {file.filename} ({pages} page(s))",
+    )
+    if not has_tokens:
+        spool.close()
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=service_charges.insufficient_detail(charge),
+        )
+
     boq_generator = BOQGenerator(db)
     result = await boq_generator.upload_and_verify(
         file=spool,
@@ -963,13 +985,19 @@ async def _broker_reachable() -> bool:
 
 
 async def _dispatch_verify_job(
-    job_id: str, path: str, filename: str, city: str, user_id: str
+    job_id: str,
+    path: str,
+    filename: str,
+    city: str,
+    user_id: str,
+    charged_tokens: float = 0.0,
 ) -> bool:
     """Hand a verify job to the Celery `boq` queue; False when none is reachable.
 
     `retry=False` keeps a rejected publish a fast, catchable error instead of a
     long publish retry - the caller then runs the job inline, so a
-    single-process environment still works.
+    single-process environment still works. `charged_tokens` travels with the
+    job so a failure can refund exactly what queueing debited.
     """
     if not await _broker_reachable():
         logger.info(f"No reachable Celery broker for BOQ job {job_id}; running inline")
@@ -978,7 +1006,9 @@ async def _dispatch_verify_job(
         from app.tasks.boq_generation_tasks import verify_boq_task
 
         verify_boq_task.apply_async(
-            args=[job_id, path, filename, city, user_id], queue="boq", retry=False
+            args=[job_id, path, filename, city, user_id, charged_tokens],
+            queue="boq",
+            retry=False,
         )
         return True
     except Exception as exc:  # broker/worker down -> caller runs it here
@@ -1039,6 +1069,11 @@ async def upload_boq_async(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=rejection,
         )
+    # Price the bill from its own page count before the upload is copied, then
+    # charge before the job is queued. A failed job refunds this exact amount
+    # (see `run_verify_job`), so a broker/parser failure never costs the caller.
+    pages = service_charges.count_document_pages(spool, file.filename)
+
     handle, path = tempfile.mkstemp(prefix="boq-job-", suffix=file_ext)
     try:
         with os.fdopen(handle, "wb") as target:
@@ -1053,6 +1088,25 @@ async def upload_boq_async(
         spool.close()
 
     city = await _resolve_rate_city(pg_db, current_user)
+
+    has_tokens, charge = await service_charges.charge(
+        pg_db,
+        str(current_user.id),
+        "boq_verify",
+        pages=pages,
+        description=f"BOQ verification job: {file.filename} ({pages} page(s))",
+    )
+    if not has_tokens:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=service_charges.insufficient_detail(charge),
+        )
+    charged_tokens = charge["tokens"]
+
     jobs = db[_BOQ_JOB_COLLECTION]
     now = datetime.utcnow()
     job_id = str((await jobs.insert_one({
@@ -1066,13 +1120,17 @@ async def upload_boq_async(
         "result": None,
     })).inserted_id)
 
-    if not await _dispatch_verify_job(job_id, path, file.filename, city, str(current_user.id)):
+    if not await _dispatch_verify_job(
+        job_id, path, file.filename, city, str(current_user.id), charged_tokens
+    ):
         # No worker/broker (single-process dev): run it here so the endpoint is
         # never a dead end. Status still flows through the job document, so the
         # client's polling code is identical either way.
         from app.tasks.boq_generation_tasks import run_verify_job
 
-        await run_verify_job(db, job_id, path, file.filename, city, str(current_user.id))
+        await run_verify_job(
+            db, job_id, path, file.filename, city, str(current_user.id), charged_tokens
+        )
 
     return _boq_job_payload(await jobs.find_one({"_id": ObjectId(job_id)}))
 
@@ -1326,17 +1384,19 @@ async def export_boq(
             detail="BOQ not found.",
         )
 
-    # Deduct the export token cost (export_pdf / export_excel / export_docx / export_csv).
-    token_service = TokenService(pg_db)
-    has_tokens = await token_service.deduct_tokens(
-        user_id=str(current_user.id),
-        action_type=f"export_{fmt}",
-        description=f"Export BOQ {boq_id} to {fmt}"
+    # Charge the admin-set export price (export_pdf / export_excel / export_docx /
+    # export_csv). Exports are flat-priced per format, so the page count is 1.
+    has_tokens, charge = await service_charges.charge(
+        pg_db,
+        str(current_user.id),
+        f"export_{fmt}",
+        pages=1,
+        description=f"Export BOQ {boq_id} to {fmt}",
     )
     if not has_tokens:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,
-            detail="Insufficient tokens for export."
+            detail=service_charges.insufficient_detail(charge),
         )
 
     filename, media_type, content = export

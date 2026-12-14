@@ -80,13 +80,21 @@ def _product(product_id, name="Dangote Cement 50kg", category="Cement"):
         name=name,
         base_price=8500.0,
         discount_price=None,
+        vendor_discount=0,
         minimum_order_quantity=10,
         quantity=500,
         unit_of_measure="bag",
-        category=SimpleNamespace(name=category),
+        category=SimpleNamespace(
+            id=uuid4(),
+            name=category,
+            fee_model="percentage",
+            platform_margin=5.0,
+            fee_fixed=0,
+        ),
         # The cart response exposes the category id for promo scope checks.
         category_id=uuid4(),
         is_verified=True,
+        images=[],
     )
 
 
@@ -105,9 +113,8 @@ def test_line_exposes_real_vendor_name_and_negotiation_opt_in():
     item = _cart_item(PRODUCT_A)
     db = _FakeSession([
         [item],
-        [(PRODUCT_A, VENDOR_ID, "Dangote Cement Plc", True)],
+        [(PRODUCT_A, VENDOR_ID, "Dangote Cement Plc", None, True)],
         _product(PRODUCT_A),
-        _image(),
     ])
 
     cart = asyncio.run(get_cart(current_user=_builder(), db=db))
@@ -118,9 +125,9 @@ def test_line_exposes_real_vendor_name_and_negotiation_opt_in():
     assert line["vendor_open_to_negotiate"] is True
     # The response contract still accepts the line (fields are declared).
     assert CartItemResponse(**line).vendor_open_to_negotiate is True
-    # One execute per: items, vendors, product, image. A cart with no negotiated
-    # line never runs the agreement lookup.
-    assert db.executed == 4
+    # One execute per: items, vendors, product. A cart with no negotiated
+    # line never runs the agreement lookup, and images are eager-loaded.
+    assert db.executed == 3
 
 
 def test_opt_in_is_per_vendor_not_cart_wide():
@@ -129,13 +136,11 @@ def test_opt_in_is_per_vendor_not_cart_wide():
     db = _FakeSession([
         items,
         [
-            (PRODUCT_A, VENDOR_ID, "Dangote Cement Plc", True),
-            (PRODUCT_B, OTHER_VENDOR_ID, "BUA Supplies", False),
+            (PRODUCT_A, VENDOR_ID, "Dangote Cement Plc", None, True),
+            (PRODUCT_B, OTHER_VENDOR_ID, "BUA Supplies", None, False),
         ],
         _product(PRODUCT_A),
-        _image(),
         _product(PRODUCT_B, name="BUA Cement 50kg"),
-        _image("https://cdn.example/bua.jpg"),
     ])
 
     cart = asyncio.run(get_cart(current_user=_builder(), db=db))
@@ -155,7 +160,6 @@ def test_missing_vendor_degrades_to_placeholder_and_no_flag():
         [item],
         [],
         _product(PRODUCT_A),
-        _image(),
     ])
 
     cart = asyncio.run(get_cart(current_user=_builder(), db=db))
@@ -180,9 +184,8 @@ def test_vendor_flag_coexists_with_the_agreed_negotiated_price():
     db = _FakeSession([
         [item],
         [agreed],
-        [(PRODUCT_A, VENDOR_ID, "Dangote Cement Plc", True)],
+        [(PRODUCT_A, VENDOR_ID, "Dangote Cement Plc", None, True)],
         _product(PRODUCT_A),
-        _image(),
     ])
 
     cart = asyncio.run(get_cart(current_user=_builder(), db=db))
@@ -200,9 +203,8 @@ def test_unseeded_cart_line_has_no_negotiated_price():
     item = _cart_item(PRODUCT_A)
     db = _FakeSession([
         [item],
-        [(PRODUCT_A, VENDOR_ID, "Dangote Cement Plc", True)],
+        [(PRODUCT_A, VENDOR_ID, "Dangote Cement Plc", None, True)],
         _product(PRODUCT_A),
-        _image(),
     ])
 
     cart = asyncio.run(get_cart(current_user=_builder(), db=db))

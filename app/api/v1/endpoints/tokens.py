@@ -63,12 +63,27 @@ async def get_token_balance(
 
 
 @router.get("/pricing")
-async def get_token_pricing():
-    """Get available token packs and pricing."""
+async def get_token_pricing(db: AsyncSession = Depends(get_db)):
+    """Token packs, legacy action costs and the admin-set Naira price list.
+
+    `service_charges` is the authoritative price list enforced by
+    `service_charge_service`; `token_costs` remains for older clients that only
+    understand whole-token actions.
+    """
+    from app.services import runtime_settings
+    from app.services import service_charge_service
+
+    await runtime_settings.refresh(db)
+    service_charges = service_charge_service.describe_rates()
     return {
         "packs": TOKEN_PACKS,
         "token_costs": TOKEN_COSTS,
-        "free_tier_monthly": 2,
+        # Monthly free allowance, in tokens (kept for older clients).
+        "free_tier_monthly": service_charges["free_tier_monthly_tokens"],
+        "free_tier_enabled": service_charges["free_tier_enabled"],
+        "free_tier_monthly_credit_ngn": service_charges["free_tier_monthly_credit_ngn"],
+        "token_value_ngn": service_charges["token_value_ngn"],
+        "service_charges": service_charges,
         # Smallest quantity a custom purchase may cover (mirrors the backend rule
         # so the UI can stop a 0-token purchase before it is ever sent).
         "min_tokens": MIN_PURCHASE_TOKENS,

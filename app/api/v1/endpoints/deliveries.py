@@ -57,6 +57,7 @@ from app.services.geo_providers import (
     search_places,
     snap_to_road,
 )
+from app.services import runtime_settings
 from app.utils.storage import StorageService
 from app.utils.geo_exif import extract_photo_metadata
 
@@ -85,10 +86,29 @@ def _require_vehicle_photos(profile: DriverProfile) -> None:
     )
 
 # Burncost commission taken on each independent-driver delivery payout (net of
-# the fee before it reaches the driver). Kept at 0 by default so no driver is
-# charged until this rate is deliberately configured; payout runs land in the
-# Settlement & Disbursement phase.
-_DRIVER_COMMISSION_RATE = Decimal("0.00")
+# the fee before it reaches the driver). Admin-editable at runtime through
+# `system_settings` (`driver_commission_percent`, a PERCENT) and defaulting to 0
+# so no driver is charged until the rate is deliberately configured. Payout runs
+# land in the Settlement & Disbursement phase.
+_DEFAULT_DRIVER_COMMISSION_PERCENT = Decimal("0")
+
+
+def _driver_commission_percent() -> Decimal:
+    """Configured commission percent (5 = 5%), clamped to ``0..100``."""
+    percent = runtime_settings.get_decimal(
+        "driver_commission_percent", _DEFAULT_DRIVER_COMMISSION_PERCENT
+    )
+    if percent <= 0:
+        return Decimal("0")
+    return min(percent, Decimal("100"))
+
+
+def _driver_commission_rate() -> Decimal:
+    """Commission as a FRACTION (5% -> 0.05), matching how it is applied below."""
+    percent = _driver_commission_percent()
+    if percent <= 0:
+        return Decimal("0.00")
+    return (percent / Decimal("100")).quantize(Decimal("0.0001"))
 
 # Money is stored to the cent; round the same way the rest of the money stack
 # does (pricing_service / settlement_service) rather than Decimal's default
@@ -370,7 +390,7 @@ async def _credit_driver_earnings(db: AsyncSession, job: DeliveryJob) -> None:
     if dup.first():
         return
     gross = Decimal(str(job.delivery_fee or 0)).quantize(_CENT, rounding=ROUND_HALF_UP)
-    commission = (gross * _DRIVER_COMMISSION_RATE).quantize(_CENT, rounding=ROUND_HALF_UP)
+    commission = (gross * _driver_commission_rate()).quantize(_CENT, rounding=ROUND_HALF_UP)
     db.add(DriverEarnings(
         driver_profile_id=job.driver_profile_id,
         delivery_job_id=job.id,
@@ -2086,7 +2106,7 @@ async def driver_earnings_summary(
     - `paid_total`       net already disbursed          (status = paid)
     - `total_net`        lifetime net across the full history (cancelled excluded)
     - `total_gross`      delivery fees those rows were earned on
-    - `commission_total` Burncost's cut (0 while `_DRIVER_COMMISSION_RATE` is 0)
+    - `commission_total` Burncost's cut (0 while the driver commission is 0)
 
     `next_payout_date` is the first of next month and is `None` when nothing is
     pending, so the UI never advertises a payout that will not happen (same
@@ -2147,7 +2167,7 @@ async def driver_earnings_summary(
         "total_net": round(float(net_total or 0), 2),
         "total_gross": round(float(gross_total or 0), 2),
         "commission_total": round(float(commission_total or 0), 2),
-        "commission_rate": float(_DRIVER_COMMISSION_RATE),
+        "commission_rate": float(_driver_commission_percent()),
         "completed_count": int(txn_count or 0),
         "paid_count": int(paid_count or 0),
         "next_payout_date": next_payout,

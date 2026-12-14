@@ -67,15 +67,15 @@ async def accrue_order(db: AsyncSession, order_id: UUID):
         return {"ok": False, "reason": "Order/vendor not found", "order_id": str(order_id)}
     vendor_id = order.items[0].vendor_id
 
-    # The buyer was only charged the client share of the platform margin at
-    # checkout; the vendor bears the remainder, deducted here from the payout.
+    # The buyer only paid the platform margin net of the listing's vendor-funded
+    # discount; that discount is deducted here from the payout as well.
     #
-    # DOUBLE-COUNT WARNING: `release_order_escrow` now deducts the same
-    # vendor-share *per line* directly from the escrow transfer to the vendor.
-    # While `SETTLEMENT_ENABLED` is off (the default) this accrual is inert, so
-    # the two paths cannot both fire. Before enabling settlement, make the ledger
-    # record the margin for reporting only (do NOT subtract it from `net_amount`
-    # again), otherwise the vendor's share would be docked twice.
+    # DOUBLE-COUNT WARNING: `release_order_escrow` also deducts the same
+    # vendor-funded discount *per line* directly from the escrow transfer to the
+    # vendor. While `SETTLEMENT_ENABLED` is off (the default) this accrual is
+    # inert, so the two paths cannot both fire. Before enabling settlement, make
+    # the ledger record the discount for reporting only (do NOT subtract it from
+    # `net_amount` again), otherwise the vendor's payout would be docked twice.
     from app.services import pricing_service
     vendor_margin = await pricing_service.vendor_margin_for_items(db, order.items)
 

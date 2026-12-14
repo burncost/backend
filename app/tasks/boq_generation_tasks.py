@@ -87,14 +87,45 @@ async def _set_job_status(db, job_id: str, status: str, **fields) -> None:
     )
 
 
+async def refund_verify_charge(job_id: str, user_id: str, charged_tokens: float) -> None:
+    """Credit back the queue-time verification charge after a job fails.
+
+    Best-effort: an unreachable Postgres (or an already-credited wallet) must not
+    mask the verification error the caller actually needs to see.
+    """
+    if not user_id or not charged_tokens or charged_tokens <= 0:
+        return
+    try:
+        from app.core.database import AsyncSessionLocal
+        from app.services.token_service import TokenService
+
+        async with AsyncSessionLocal() as session:
+            await TokenService(session).refund_tokens(
+                user_id,
+                charged_tokens,
+                action_type="boq_verify_refund",
+                boq_id=job_id,
+                description=f"Refund: BOQ verification job {job_id} failed",
+            )
+    except Exception as exc:  # noqa: BLE001 - never replace the job error
+        logger.error(f"Could not refund BOQ verification charge for job {job_id}: {exc}")
+
+
 async def run_verify_job(
-    db, job_id: str, path: str, filename: str, city: str = "Abuja", user_id: str = ""
+    db,
+    job_id: str,
+    path: str,
+    filename: str,
+    city: str = "Abuja",
+    user_id: str = "",
+    charged_tokens: float = 0.0,
 ) -> dict:
     """Verify the uploaded file at `path` and record the outcome on the job.
 
     Shared by the Celery task (its own event loop) and the endpoint's inline
     fallback (the request's loop), so both paths report status identically and
-    the temp upload is always removed once the handle is closed.
+    the temp upload is always removed once the handle is closed. `charged_tokens`
+    is refunded when verification fails.
     """
     await _set_job_status(db, job_id, "running")
     upload = None
@@ -106,6 +137,7 @@ async def run_verify_job(
     except Exception as exc:  # noqa: BLE001 - the job must record its own failure
         logger.error(f"Background BOQ verification failed for job {job_id}: {exc}")
         await _set_job_status(db, job_id, "failed", error=str(exc))
+        await refund_verify_charge(job_id, user_id, charged_tokens)
         return {"status": "failed", "error": str(exc)}
     finally:
         if upload is not None:
@@ -123,7 +155,12 @@ async def run_verify_job(
 ### Verify an uploaded bill off the request thread (queued by /boqs/verify/async)
 @celery_app.task(name="verify_boq")
 def verify_boq_task(
-    job_id: str, path: str, filename: str, city: str = "Abuja", user_id: str = ""
+    job_id: str,
+    path: str,
+    filename: str,
+    city: str = "Abuja",
+    user_id: str = "",
+    charged_tokens: float = 0.0,
 ):
     try:
         logger.info(f"Starting background BOQ verification: job {job_id}")
@@ -138,11 +175,19 @@ def verify_boq_task(
             raise RuntimeError("MongoDB unavailable; cannot record the BOQ job")
 
         import asyncio
-        asyncio.run(run_verify_job(db, job_id, path, filename, city, user_id))
+        asyncio.run(
+            run_verify_job(db, job_id, path, filename, city, user_id, charged_tokens)
+        )
 
         return {"status": "success", "job_id": job_id}
 
     except Exception as e:
         logger.error(f"Error verifying BOQ job {job_id}: {str(e)}")
+        # The job never reached `run_verify_job`, so its refund was never issued.
+        import asyncio
+        try:
+            asyncio.run(refund_verify_charge(job_id, user_id, charged_tokens))
+        except Exception as refund_exc:  # noqa: BLE001 - keep the original error
+            logger.error(f"Refund failed for BOQ job {job_id}: {refund_exc}")
         raise
 

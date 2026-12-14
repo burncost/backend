@@ -7,6 +7,7 @@ from datetime import date
 
 from app.core.database import get_db
 from app.models.product import Product
+from app.services import pricing_service
 
 import logging
 
@@ -51,7 +52,7 @@ async def get_live_prices(
     query = (
         select(Product)
         .where(Product.status == "active")
-        .options(selectinload(Product.vendor))
+        .options(selectinload(Product.vendor), selectinload(Product.category))
     )
 
     if search:
@@ -66,20 +67,24 @@ async def get_live_prices(
 
     prices = []
     for p in products:
-        current_price = float(p.discount_price or p.base_price)
-        base_price = float(p.base_price)
+        fee = pricing_service.fee_from_category_row(getattr(p, "category", None))
+        builder = pricing_service.builder_pricing(
+            p.discount_price or p.base_price,
+            fee,
+            getattr(p, "vendor_discount", 0),
+        )
+        current_price = float(builder["builder_price"])
+        base_price = float(builder["builder_regular_price"])
 
         vendor = getattr(p, "vendor", None)
         region_parts = [getattr(vendor, "city", None), getattr(vendor, "state", None)] if vendor else []
         region = ", ".join([part for part in region_parts if part]) or "Nigeria"
 
-        # Determine trend based on discount. The percentage is always derived from
-        # the actual prices: the stored discount_percentage column can be stale and
-        # then disagrees with the price fields rendered next to it in the UI.
-        if p.discount_price and p.discount_price < p.base_price:
+        # Trend compares the buyer's builder price to the pre-discount builder price.
+        if current_price < base_price:
             trend = "down"
             change = f"-{round((1 - current_price / base_price) * 100, 2):g}%"
-        elif p.discount_price and p.discount_price > p.base_price:
+        elif current_price > base_price:
             trend = "up"
             change = f"+{round((current_price / base_price - 1) * 100, 2):g}%"
         else:
@@ -90,6 +95,7 @@ async def get_live_prices(
             "name": p.name,
             "region": region,
             "current_price": current_price,
+            "base_price": base_price,
             "unit": p.unit_of_measure or "unit",
             "trend": trend,
             "change": change,
